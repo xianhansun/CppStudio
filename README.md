@@ -18,6 +18,8 @@
   `Ctrl+Shift+Y` 打开「样式自定义与导出」（属性配色、样式自定义修改区域、导出栏）。
 - 16x16 小图标工具栏，可归类功能聚合到末端「功能」下拉栏（5 组，含插件管理入口）。
 - **滚动条**：编辑区与输出面板滚动条始终显示（可切自动/隐藏），无箭头圆角滑块，配色随编辑区配色与界面主题自适应；详见「滚动条显示规则与主题适配」。
+- **文件标签颜色与图标**：按扩展名区分——头文件（`.h` / `.hpp` / `.hh` / `.hxx` / `.h++`）固定红色（红色 H 文件图标），源文件（`.c` / `.cpp` / `.cc` / `.cxx`）蓝色（蓝色 C 文件图标），其余扩展名不着色（灰白文档图标）；详见「文件标签颜色与图标（按扩展名）」。
+- **资源管理器文件图标**：点「文件关联」后，Windows 资源管理器里头文件（`.h` / `.hpp` / `.hh` / `.hxx` / `.h++`）显示红色 C++ 牌图标（`header.ico`），源文件（`.c` / `.cpp` / `.cc` / `.cxx`）显示蓝色 C++ 牌图标（`source.ico`，与应用图标同款）；图标沿用程序图标的圆角牌造型，仅按类别换配色；详见「资源管理器文件图标（头文件红 / 源文件蓝）」。
 - **编码转换**：「工具 → 编码转换」可把当前 GBK 文件一键转为 UTF-8（无 BOM / 带 BOM）并写盘，混合编码文件按段识别后可无损统一为 UTF-8/GBK，也可勾选「保存时自动将 GBK 转为 UTF-8（无 BOM）」；详见「编码转换（GBK → UTF-8）」。
 - **开放插件接口**：`plugins\` 目录按清单注册，可在「插件 → 插件管理」勾选启用/禁用，插件动作挂到「插件」菜单并拥有独立设置存储；详见「插件接口与插件管理」。
 - 新建文件**默认空白，不套用任何初始模板**；可在「工具 → 新建文件模板」选择
@@ -39,6 +41,8 @@
   拖动期间不弹菜单，松开后选区保留，可直接配合 `Ctrl+/` 批量注释。
 - 自绘 `app.ico` 已嵌入根目录 EXE 与打包版 EXE；根目录 `CppStudio.exe` 是免依赖启动器，
   先做单实例路由（复用已开窗口），无实例时才转发到 `dist\CppStudio\CppStudio.exe`。
+- 根目录 `header.ico` / `source.ico` 是 Windows 资源管理器按扩展名显示的文件类型图标
+  （头文件红色牌 / 源文件蓝色牌，均为应用图标的 C++ 牌面换色），由文件关联写入 `DefaultIcon` 使用。
 
 ## 启动与卸载
 
@@ -55,6 +59,56 @@
 下次启动自动恢复；配置缺失/损坏或窗口已不在可用屏幕内时安全回落到默认 1120x720。
 想让 `.cpp` 双击默认用本软件打开，在「工具 → C/C++ 文件关联」里点「关联」即可。
 
+### 资源管理器文件图标（头文件红 / 源文件蓝）
+
+文件关联同时写入两类 ProgID，使 Windows 资源管理器像 Dev-C++ 5.11 一样按文件类型显示不同颜色的文件图标：
+
+| 类别 | 扩展名 | 注册表 ProgID | DefaultIcon 图标 |
+|---|---|---|---|
+| 头文件 | `.h` `.hpp` `.hh` `.hxx` `.h++` | `CppStudio.Header` | `header.ico`（红色 C++ 牌：红底渐变 + 白 `C++` + 浅暖色提示符） |
+| 源文件 | `.c` `.cpp` `.cc` `.cxx` | `CppStudio.Source` | `source.ico`（蓝色 C++ 牌：与应用图标同款蓝底 + 青提示符） |
+
+- 两类 ProgID 共用同一打开命令（`"<安装根>\CppStudio.exe" "%1"`），资源管理器「类型」列分别显示
+  `CppStudio C/C++ 头文件` / `CppStudio C/C++ 源文件`；
+- Windows 11 对 `HKLM\Software\Classes` 已有 `OpenWithProgids` 的扩展名（如 `.hh` / `.hxx` / `.cxx`）
+  在 `HKCU\...\Explorer\FileExts\<ext>\OpenWithList` 为空时会忽略 HKCU 默认 ProgID 并回退到
+  「选择应用」；关联时会在 `OpenWithList` 中登记 `CppStudio.exe`（保留其它程序条目，仅缺失时追加），
+  解除关联/卸载时移除本软件写入的记录；
+- 写入后调用 `SHChangeNotify(SHCNE_ASSOCCHANGED)` 通知资源管理器刷新关联与图标；
+  若仍显示旧图标，按 `F5` 刷新或重新打开文件夹，个别系统需在任务管理器重启「Windows 资源管理器」；
+- 资源管理器图标沿用应用图标的牌面造型（圆角渐变牌 + 白色 `C++` + 提示符条 + 右上圆点），
+  只按类别换配色：源文件保留原蓝青配色，头文件换成红色牌面（`header.ico` 内不含蓝 / 青像素）；
+  软件内标签图标（彩色文档 `H` / `C`）保持原样，两者互不影响；
+- 扩展名规则与软件内标签共用 `src/file_colors.py` 的扩展名表（头文件红 / 其它源文件蓝），
+  资源管理器图标配色由 `EXPLORER_ICON_PALETTES` 维护，标签图标由 `TAB_ICON_COLORS` 维护；
+- 旧版把所有扩展名都指向 `CppStudio.Source`，Windows 11 的 `UserChoiceLatest` 可能把头文件继续
+  锁定在旧 ProgID（蓝色图标）；关联时会自动清理本软件自己的旧锁定并回落到 `CppStudio.Header`
+  （只清理指向 `CppStudio.Source` 的头文件项，不碰其它程序）；若系统 ACL 阻止清理，会提示手动重新选择；
+- `header.ico` / `source.ico` 缺失时「关联」会失败并提示重新解压完整分享包（源码目录可运行
+  `scripts/make_ico.py` 重新生成）。
+
+### 图标与配色接口（v1，冻结）
+
+图标与配色已整理为统一接口并在 v1 冻结（只增不改）；改色 / 改文件名 / 改名都会触发自测失败。
+
+| 归属 | 资源 / 接口 | 说明 |
+|---|---|---|
+| 应用图标 | `icons.app_pixmap()` / `icons.app_icon()` / `icons.write_app_ico()` → `app.ico` | 圆角蓝牌 + 白 `C++` + 青色提示符条 + 圆点 |
+| 资源管理器图标 | `icons.explorer_file_pixmap(kind, size)` / `icons.write_explorer_file_ico(path, kind)` | `RED` → `header.ico`（红牌）、`BLUE` → `source.ico`（蓝牌，与应用图标同款）；其它类别抛 `ValueError` |
+| 软件内标签图标 | `icons.file_tab_pixmap(kind, size, dark=)` / `icons.file_tab_icon(kind, dark=)` | 彩色文档 `H` / `C` 或灰白文档，随暗 / 亮主题，与资源管理器图标互不影响 |
+| 工具栏 / 菜单图标 | `icons.tool_icon()` / `icons.icon_for()` / `icons.TOOL_ICON_KEYS` | 18 个工具图标键（按声明顺序） |
+| 配色规则（唯一来源） | `file_colors.EXPLORER_ICON_FILES` / `EXPLORER_ICON_PALETTES` / `EXPLORER_GRADIENT_DARKEN` / `explorer_icon_palette(kind)` / `explorer_icon_color(kind)` | 文件名、底色 `base`、提示符 `accent`、圆点 `dot` 与渐变暗端系数；`header.ico`/`source.ico` 文件名也由此处派生到 `associations.ICON_FILES` 与 `scripts/build.py` |
+| 标签配色规则 | `file_colors.TAB_TEXT_COLORS` / `TAB_ICON_COLORS` / `tab_text_color()` / `tab_icon_color()` | 软件内标签文字与图标（暗 / 亮主题分档） |
+
+- v1 冻结配色：`RED = {base #D64545, accent #FFC9B8, dot #FFE6DE}`，`BLUE = {base #2E6EA8, accent #3FC1C9, dot #7FE3E8}`，
+  渐变暗端 = `base.darker(185)`；文件名 `RED → header.ico`、`BLUE → source.ico`。
+- 对外清单：`file_colors.__all__` 与 `icons.__all__`（`ICON_API_VERSION = "1"`）；导出入口只有 `scripts/make_ico.py`
+  （`file_colors → icons → 根目录 .ico`），自测校验配色常量、接口清单与两个 `.ico` 的主通道颜色。
+- 冻结后不建议改动：`EXPLORER_ICON_*` / `TAB_*` 色值与文件名、`icons` 公开函数名与签名的既有语义、
+  `header.ico` / `source.ico` / `app.ico` 的造型与配色、`.ico` 必须位于安装根目录的约定、
+  ProgID（`CppStudio.Source` / `CppStudio.Header`）与扩展名划分（头文件红 / 源文件蓝）；
+  确需调整时应升 `ICON_API_VERSION` 并同步更新自测中的冻结断言与 README。
+
 ### 在其他电脑上设置默认打开方式（Windows 10/11 必看）
 
 本软件是绿色版，没有安装程序，因此**不会出现在 Windows「默认应用」的应用列表里**，
@@ -67,8 +121,8 @@
 3. 若第 4 列仍显示其它程序（或双击 `.cpp` 仍用旧程序打开），说明 Windows 的
    `UserChoice` 保护锁定了原默认应用，这是系统限制，不是软件或操作问题。此时请手动指定：
    - **Windows 11**：设置 → 应用 → 默认应用 → 按文件类型指定默认应用 → 输入/找到
-     `.cpp`（以及 `.c`、`.cc`、`.cxx`、`.h`、`.hpp`）→ 选择默认值 → 「选择电脑上的应用」
-     → 浏览到 `CppStudio.exe`；
+     `.cpp`（以及 `.c`、`.cc`、`.cxx`、`.h`、`.hpp`、`.hh`、`.hxx`、`.h++`）→ 选择默认值 →
+     「选择电脑上的应用」→ 浏览到 `CppStudio.exe`；
    - **Windows 10**：设置 → 应用 → 默认应用 → 按文件类型指定默认应用 → `.cpp` →
      选择其它应用 → 更多应用 → 在这台电脑上查找其它应用 → 选中 `CppStudio.exe`；
    - 或直接右键源文件 → 打开方式 → 选择其它应用 → 勾选「始终使用此应用」。
@@ -179,6 +233,38 @@
   配色（5.11 白底 / 深色主题）按比例派生，输出面板与界面外壳随「暗色 / 亮色」界面主题切换。
 - 同步：切换模式立即应用到现有标签与输出面板，并调用 `_save_settings()` 原子写入配置；
   新建/打开文件、启动、切换编辑区配色与缩放时都会重新套用；`sanitize_settings` 对未知值回退 `always`。
+
+## 文件标签颜色与图标（按扩展名）
+
+修改模块：`src/file_colors.py`（扩展名 → 颜色映射表，文字色阶 `TAB_TEXT_COLORS` 与图标主体色
+`TAB_ICON_COLORS`）、`src/icons.py`（`file_tab_icon()` 自绘 16–48px 文档图标并缓存）、
+`src/main_window.py`（`_apply_tab_colors` / `_set_tab_title`，打开/切换/拖动/另存/主题切换时同步图标与文字色）、
+`src/theme.py`（标签样式表不再固定文字色，改由代码逐标签 `setTabTextColor` 设置）。
+
+第一阶段仅支持蓝 / 红两色，颜色作用于顶部文件标签的**文件图标与文字**（不改文件名与任何编辑/编译逻辑）：
+
+| 类别 | 扩展名 | 文件图标（暗 / 亮主体色） | 未选中文字（暗 / 亮） | 选中文字（暗 / 亮） |
+|---|---|---|---|---|
+| 头文件（固定红） | `.h` `.hpp` `.hh` `.hxx` `.h++` | 红色文档 + 白色 `H`（`#E53935` / `#C62828`） | `#FF6B6B` / `#C62828` | `#FFD6D6` / `#FFE0E0` |
+| 其他着色（蓝） | `.c` `.cpp` `.cc` `.cxx` | 蓝色文档 + 白色 `C`（`#1E88E5` / `#1565C0`） | `#4FC3F7` / `#1565C0` | `#CFE8FF` / `#D8ECFF` |
+| 未登记 | 其余（`.txt` / `.md` / 无扩展名等） | 灰白文档 + 行线（不使用红 / 蓝） | 主题前景色 | 白色 |
+
+- 映射集中维护：`src/file_colors.py` 的 `HEADER_EXTENSIONS` / `SOURCE_EXTENSIONS` 两张集合派生
+  `EXTENSION_COLORS` 映射表，文字与图标共用同一套 `color_kind()` 判定；扩展名不区分大小写，
+  多后缀按最后一个后缀判定（`a.tar.h` 判为头文件，`a.hpp.bak` 不着色）。
+- 红色只可能落到头文件：模块导入时校验两张集合不相交、`RED` 只属于 `HEADER_EXTENSIONS`，
+  运行时 `color_kind()` 先判头文件，`tab_text_color()` 与 `tab_icon_color()` 对非红 / 蓝类别返回 `None`；
+  未登记或非头文件扩展名不会得到红色（图标也不会选中红色主体色）。
+- 文件图标：`icons.file_tab_icon(kind, dark=...)` 在 64×64 坐标系绘制后按 16/20/24/32/48px 栅格化
+  （`QPainter` 矢量绘制，不依赖外部素材，`QIcon` 按 `(类别, 主题)` 缓存）；彩色文档带白色描边与右上折角，
+  在深 / 浅标签底以及选中标签的蓝色高亮底上都保持清晰轮廓；未登记扩展名使用灰白文档图标，不带红 / 蓝。
+- 选中标签沿用主题蓝色高亮底，文字使用同色系浅色阶保证对比度，图标自带白描边因此不随选中态换色；
+  底部输出面板标签仍用原主题前景色 / 白色且不带文件图标，不受影响。
+- 动态同步：打开/新建、编辑出现 `*`、另存为改变扩展名、切换/关闭/拖动标签、切换暗 / 亮界面主题时
+  都会重新套用图标与文字颜色。
+- Windows 资源管理器的文件图标使用同一套红 / 蓝规则：头文件显示 `header.ico`（红色 C++ 牌），
+  源文件显示 `source.ico`（蓝色 C++ 牌，与应用图标同款）；由 `src/associations.py` 在关联时写入 `DefaultIcon`，
+  详见「资源管理器文件图标（头文件红 / 源文件蓝）」。
 
 ## 编码转换（GBK → UTF-8）
 
@@ -340,7 +426,9 @@ CppStudio\
 ├─ 启动.bat                       等效启动方式
 ├─ 卸载.bat                       清理 HKCU 文件关联注册表（不删文件）
 ├─ README.md                      使用说明（本文件）
-├─ app.ico                        自绘图标（文件关联显示用）
+├─ app.ico                        应用主图标（启动器 / 主程序 EXE 与窗口）
+├─ header.ico                     资源管理器头文件图标（红色 C++ 牌，.h/.hpp/.hh/.hxx/.h++）
+├─ source.ico                     资源管理器源文件图标（蓝色 C++ 牌，应用图标同款，.c/.cpp/.cc/.cxx）
 ├─ settings.json                  独立配置，首次启动自动写入本机工具链路径
 ├─ dist\CppStudio\                主程序 CppStudio.exe + _internal 运行库（免 Python）
 ├─ toolchain\MinGW64\             TDM-GCC 4.9.2（g++ / gcc）+ gdb 7.8.1
@@ -370,23 +458,25 @@ CppStudio\                      GitHub 仓库根目录（只跟踪源码 / 脚�
 │  ├─ style_dialog.py           样式自定义与导出对话框
 │  ├─ syntax_theme.py           主题样式文件解析/序列化
 │  ├─ theme.py                  UI 主题与 5.11 配色常量（含滚动条样式生成）
+│  ├─ file_colors.py            文件标签按扩展名着色的规则表（头文件红 / 源文件蓝）与文字/图标色阶
 │  ├─ associations.py           HKCU 文件关联（可逆、带备份与幂等清理）
 │  ├─ scrollbars.py             滚动条显示规则（auto/always/hidden）与统一 QSS
 │  ├─ plugins.py                插件清单发现 / 注册表 / PluginAPI / 启停与设置存储
 │  ├─ plugin_dialog.py          插件管理对话框（勾选启用/禁用、重扫、打开插件目录）
 │  ├─ applog.py                 轻量运行日志（logs\cppstudio.log，512KB 轮转，未捕获异常记录）
-│  └─ icons.py                  自绘图标
+│  └─ icons.py                  自绘图标（含按扩展名着色的文件标签类型图标）
 ├─ plugins\sample_header\      内置示例插件（默认禁用；manifest + 入口）
 ├─ themes\CppStudio_Dark.syntax 内置暗色主题样式文件
-├─ tests\selftest.py            集成自测（编码/编译/调试/主题/滚动条/插件/打包版/关联/启动器）
+├─ tests\selftest.py            集成自测（编码/编译/调试/主题/文件标签颜色/滚动条/插件/打包版/关联/启动器）
 ├─ tests\fixtures\              自测夹具（编码样本、练习源码、基准样式.syntax）
 ├─ scripts\build.py             一键构建：启动器 → PyInstaller → 可选分享包 ZIP
-├─ scripts\make_ico.py          由矢量绘制导出 app.ico 与图标预览
+├─ scripts\make_ico.py          由矢量绘制导出 app.ico、header.ico、source.ico 与图标预览
 ├─ launcher.cpp / launcher.rc   根目录免依赖启动器源码与图标资源
 ├─ CppStudio.spec               PyInstaller 打包配置（路径相对 spec 所在目录）
 ├─ 构建.bat / 自检.bat / 启动.bat / 卸载.bat
 ├─ requirements.txt             源码运行/打包依赖（仅 PySide6-Essentials + PyInstaller）
-└─ app.ico                      自绘图标
+├─ app.ico                      应用主图标
+└─ header.ico / source.ico      资源管理器文件类型图标（头文件红牌 / 源文件蓝牌，应用图标换色）
 ```
 
 以下目录/文件**不入库**（已写入 `.gitignore`），由构建脚本生成或使用者在本地放置：
@@ -458,8 +548,10 @@ CppStudio\                      GitHub 仓库根目录（只跟踪源码 / 脚�
 
 本软件是**绿色版**，没有安装程序，也没有写 `HKLM/HKCU\...\Uninstall`、`App Paths`、
 `Applications` 等安装信息，因此「控制面板 → 程序和功能」里不会出现它，也无需卸载注册表项。
-全部注册表痕迹只有一处：`HKCU\Software\Classes` 下 6 个扩展名的默认值 + `CppStudio.Source`
-ProgID 子树（`DefaultIcon`、`shell\open\command`），由文件关联功能产生，仅当前用户，不写 HKLM。
+全部注册表痕迹只有一处，仅当前用户、不写 HKLM：`HKCU\Software\Classes` 下 9 个扩展名的默认值 +
+两棵 ProgID 子树（`CppStudio.Source` 源文件蓝色图标、`CppStudio.Header` 头文件红色图标，均含
+`DefaultIcon`、`shell\open\command`），以及 `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\<ext>\OpenWithList`
+中本软件登记并最终清理的 `CppStudio.exe` 条目（由文件关联功能产生）。
 
 卸载步骤：
 

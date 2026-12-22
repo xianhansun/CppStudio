@@ -25,8 +25,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from PySide6.QtCore import QRect, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import (QAction, QDesktopServices, QFont, QKeySequence,
-                           QTextCursor, QTextDocument)
+from PySide6.QtGui import (QAction, QColor, QDesktopServices, QFont,
+                           QKeySequence, QTextCursor, QTextDocument)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDockWidget, QFileDialog,
                                QFontComboBox, QFormLayout, QHeaderView, QInputDialog,
@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
 import applog
 import associations
 import cli
+import file_colors
 import icons
 import scrollbars
 import theme
@@ -342,11 +343,14 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.setTabsClosable(True)
         self.tabs.setMovable(True)
+        self.tabs.setIconSize(QSize(16, 16))
         self.tabs.tabCloseRequested.connect(self.close_tab)
         self.tabs.currentChanged.connect(self.refresh_status)
+        self.tabs.currentChanged.connect(lambda _i: self._apply_tab_colors())
         bar = self.tabs.tabBar()
         bar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         bar.customContextMenuRequested.connect(self.on_tab_context_menu)
+        bar.tabMoved.connect(lambda *_: self._apply_tab_colors())
         self.setCentralWidget(self.tabs)
 
         self.out_compile = QPlainTextEdit()
@@ -392,6 +396,7 @@ class MainWindow(QMainWindow):
                         (self.var_table, "局部变量")):
             bottom.addTab(w, name)
         self.bottom_tabs = bottom
+        bottom.currentChanged.connect(lambda _i, tw=bottom: self._apply_plain_tab_colors(tw))
         self.out_dock = QDockWidget("输出 / 调试 / 问题", self)
         self.out_dock.setObjectName("OutputDock")
         self.out_dock.setWidget(bottom)
@@ -710,6 +715,7 @@ class MainWindow(QMainWindow):
             w.setStyleSheet(theme.output_stylesheet(self.settings["ui_theme"]))
             scrollbars.apply_to_plain_text_edit(
                 w, self.settings.get("scrollbar_mode", scrollbars.DEFAULT_SCROLLBAR_MODE))
+        self._apply_tab_colors()   # 主题切换后按暗/亮色阶刷新标签文字色
         self.lbl_state.setText("缩放: %d%%" % int(self.settings["font_size"] / 11 * 100))
         self._save_settings()
 
@@ -812,8 +818,49 @@ class MainWindow(QMainWindow):
         e.cursorPositionChanged.connect(self.refresh_status)
         self.tabs.addTab(e, d.path.name)
         self.tabs.setCurrentWidget(e)
+        self._apply_tab_colors()
         self.refresh_status()
         self.update_action_states()
+
+    # ---------------- 文件标签颜色（按扩展名） ----------------
+    def _apply_plain_tab_colors(self, tabs: QTabWidget):
+        """普通标签（输出面板等）：未选中用主题前景色、选中用白色，与旧样式表一致。"""
+        dark = self.settings.get("ui_theme", "暗色") == "暗色"
+        fg = "#E6E6E6" if dark else "#202020"
+        bar, cur = tabs.tabBar(), tabs.currentIndex()
+        for i in range(tabs.count()):
+            bar.setTabTextColor(i, QColor("#FFFFFF" if i == cur else fg))
+
+    def _apply_tab_colors(self):
+        """按扩展名刷新全部文件标签的图标与文字色（头文件红 / 其它登记源文件蓝 / 其余中性）。
+
+        样式表不再固定 QTabBar 文字色，否则会覆盖 setTabTextColor 的逐标签颜色；
+        选中态文字改用同色系浅色阶，保证在主题高亮底上仍然清晰；图标为白描边彩色文档，
+        暗 / 亮主题各有一档主体色，未登记扩展名用灰白文档图标（不使用红 / 蓝）。
+        每次切换标签、移动标签、主题变化、标签标题 / 路径变化后都会重新套用。
+        """
+        theme_name = self.settings.get("ui_theme", "暗色")
+        dark = theme_name == "暗色"
+        fallback = "#E6E6E6" if dark else "#202020"
+        bar, cur = self.tabs.tabBar(), self.tabs.currentIndex()
+        for i in range(self.tabs.count()):
+            d = getattr(self.tabs.widget(i), "doc", None)
+            kind = file_colors.color_kind(d.path) if d is not None else None
+            selected = i == cur
+            color = file_colors.tab_text_color(kind, dark=dark, selected=selected)
+            if color is None:
+                color = "#FFFFFF" if selected else fallback
+            bar.setTabTextColor(i, QColor(color))
+            bar.setTabIcon(i, icons.file_tab_icon(kind, dark=dark))
+        if hasattr(self, "bottom_tabs"):
+            self._apply_plain_tab_colors(self.bottom_tabs)
+
+    def _set_tab_title(self, e: CodeEditor, d: Document):
+        """更新标签文字（文件名 + 未保存星号），并同步按扩展名决定的标签颜色。"""
+        idx = self.tabs.indexOf(e)
+        if idx >= 0:
+            self.tabs.setTabText(idx, d.path.name + (" *" if d.dirty else ""))
+            self._apply_tab_colors()
 
     def template_text(self) -> str:
         """按设置取新建文件内容；默认「空白」，不套用初始模板。"""
@@ -846,7 +893,7 @@ class MainWindow(QMainWindow):
         # 空白模板不标脏（未产生任何改动）；非空模板沿用既有「待保存」状态
         e.doc.dirty = bool(text)
         if text:
-            self.tabs.setTabText(self.tabs.indexOf(e), d.path.name + " *")
+            self._set_tab_title(e, d)
 
     def ask_encoding(self, path: Path, info: EncodingInfo) -> EncodingInfo | None:
         box = QMessageBox(self)
@@ -974,9 +1021,7 @@ class MainWindow(QMainWindow):
     def on_text_changed(self, e: CodeEditor):
         d: Document = e.doc
         d.dirty = normalize_lines(e.toPlainText()) != d.original_text
-        idx = self.tabs.indexOf(e)
-        if idx >= 0:
-            self.tabs.setTabText(idx, d.path.name + (" *" if d.dirty else ""))
+        self._set_tab_title(e, d)
         self.refresh_status()
 
     def _write_doc_bytes(self, d: Document, out: bytes) -> bool:
@@ -1046,9 +1091,7 @@ class MainWindow(QMainWindow):
             # detect 仍会返回混合编码，元数据保持正确。
             d.info = detect(out)
         d.original_bytes, d.original_text, d.dirty = out, text, False
-        idx = self.tabs.indexOf(e)
-        if idx >= 0:
-            self.tabs.setTabText(idx, d.path.name)
+        self._set_tab_title(e, d)
         if auto_target is not None and old_info.codec != d.info.codec:
             msg = "已保存并转为 UTF-8（无 BOM）: %s | sha256 %s" % (
                 d.path.name, sha256(out)[:12])
@@ -1092,15 +1135,11 @@ class MainWindow(QMainWindow):
             # 写盘失败：回滚文档元数据，保留未命名/原路径与未保存状态
             (d.path, d.info, d.original_bytes, d.original_text,
              d.dirty, d.untitled) = old_state
-            idx = self.tabs.indexOf(e)
-            if idx >= 0:
-                self.tabs.setTabText(idx, d.path.name + (" *" if d.dirty else ""))
+            self._set_tab_title(e, d)
             return False
         self.settings["last_dir"] = str(new_path.parent)
         self._save_settings()
-        idx = self.tabs.indexOf(e)
-        if idx >= 0:
-            self.tabs.setTabText(idx, d.path.name)
+        self._set_tab_title(e, d)
         return True
 
     # ---------------- 文件标签栏右键 ----------------
@@ -1163,6 +1202,7 @@ class MainWindow(QMainWindow):
                 self.tabs.setCurrentIndex(idx)
                 if not self.save_current(): return
         self.tabs.removeTab(idx)
+        self._apply_tab_colors()
         e.deleteLater()
         self.update_action_states()
 
@@ -1655,9 +1695,7 @@ class MainWindow(QMainWindow):
 
     # ---------------- 编码转换（GBK → UTF-8 等） ----------------
     def _refresh_tab_title(self, e, d: Document):
-        idx = self.tabs.indexOf(e)
-        if idx >= 0:
-            self.tabs.setTabText(idx, d.path.name + (" *" if d.dirty else ""))
+        self._set_tab_title(e, d)
 
     def _convert_doc_encoding(self, e, d: Document, target: str,
                               save: bool = True, confirm: bool = True) -> bool:
@@ -1801,19 +1839,23 @@ class MainWindow(QMainWindow):
             6000)
 
     def file_associations(self):
-        dlg = QDialog(self); dlg.setWindowTitle("C/C++ 源文件打开方式关联 (HKCU, 可逆)")
-        dlg.resize(820, 340)
+        dlg = QDialog(self); dlg.setWindowTitle("C/C++ 文件关联与文件图标 (HKCU, 可逆)")
+        dlg.resize(860, 360)
         v = QVBoxLayout(dlg)
         tab = QTableWidget(0, 4)
         tab.setHorizontalHeaderLabels(["扩展名", "注册表 ProgID", "打开命令",
                                        "Windows 默认(UserChoice)"])
         tab.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
-        tab.setColumnWidth(0, 70); tab.setColumnWidth(1, 150); tab.setColumnWidth(3, 190)
+        tab.setColumnWidth(0, 70); tab.setColumnWidth(1, 160); tab.setColumnWidth(3, 190)
         v.addWidget(tab)
-        info = QLabel("仅关联 C/C++ 源文件扩展名，不关联 .dev 工程文件。\n"
-                      "Windows 10/11 若「Windows 默认」列仍是其它程序，需到「设置 → 应用 → "
-                      "默认应用 → 按文件类型指定默认应用」为对应扩展名选择 CppStudio.exe。\n"
-                      "备份: associations_backup.json")
+        info = QLabel(
+            "关联 9 个 C/C++ 扩展名：源文件 .c/.cpp/.cc/.cxx ↔ 蓝色 C++ 图标（source.ico），"
+            "头文件 .h/.hpp/.hh/.hxx/.h++ ↔ 红色 C++ 图标（header.ico）；不关联 .dev 工程文件。\n"
+            "关联会写入 HKCU 下的 ProgID、DefaultIcon 与资源管理器 OpenWithList；"
+            "Windows 10/11 若「Windows 默认」列仍是其它程序，需到「设置 → 应用 → "
+            "默认应用 → 按文件类型指定默认应用」为对应扩展名选择 CppStudio.exe。\n"
+            "关联后若资源管理器图标未立刻变化，按 F5 刷新或重新打开文件夹；"
+            "备份: associations_backup.json")
         info.setWordWrap(True)
         v.addWidget(info)
         bb = QDialogButtonBox()
@@ -1843,7 +1885,8 @@ class MainWindow(QMainWindow):
                 if rep.get("ok") and rep.get("warning"):
                     QMessageBox.warning(dlg, "关联", rep["warning"])
                 elif rep.get("ok"):
-                    QMessageBox.information(dlg, "关联", "结果: %s\n已关联: %s" %
+                    QMessageBox.information(dlg, "关联",
+                                            "结果: %s\n已关联: %s\n文件图标: 头文件红色 C++ 牌 / 源文件蓝色 C++ 牌" %
                                             (rep.get("verified"), ", ".join(rep.get("extensions", []))))
                 else:
                     QMessageBox.warning(dlg, "关联", "关联失败: %s" % rep.get("error", "未知错误"))

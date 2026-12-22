@@ -157,8 +157,10 @@ QToolBar QToolButton::menu-indicator {{ image: none; width: 0px; }}
 QDockWidget {{ color: {fg}; font-size: {sz}pt; }}
 QDockWidget::title {{ background: {panel}; padding: 4px; border-bottom: 1px solid {border}; }}
 QTabWidget::pane {{ border: 1px solid {border}; background: {bg}; }}
-QTabBar::tab {{ background: {panel}; color: {fg}; padding: 4px 10px; border: 1px solid {border}; }}
-QTabBar::tab:selected {{ background: {sel}; color: #FFFFFF; }}
+/* 标签文字色由代码逐标签设置（setTabTextColor，见 main_window._apply_tab_colors）；
+   此处不能写 color，否则 QSS 会覆盖按扩展名区分的标签颜色。 */
+QTabBar::tab {{ background: {panel}; padding: 4px 10px; border: 1px solid {border}; }}
+QTabBar::tab:selected {{ background: {sel}; }}
 QStatusBar {{ background: {panel}; color: {fg}; font-size: {sz}pt; }}
 QTableWidget, QTreeView, QListView {{ background: {panel}; color: {fg};
     alternate-background-color: {"#313131" if dark else "#F7F7F7"};

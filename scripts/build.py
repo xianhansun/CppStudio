@@ -24,6 +24,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
+sys.path.insert(0, str(SRC))
+import file_colors  # noqa: E402  图标文件名唯一来源（v1 冻结）
+
 TOOLCHAIN = ROOT / "toolchain" / "MinGW64" / "bin"
 LAUNCHER = ROOT / "CppStudio.exe"
 DIST_DIR = ROOT / "dist"
@@ -32,7 +35,9 @@ APP_EXE = DIST_APP / "CppStudio.exe"
 BUILD_DIR = ROOT / "build"
 SHARE_ZIP = ROOT / "CppStudio_分享版.zip"
 SHARE_TOP = "CppStudio"
-SHARE_FILES = ("CppStudio.exe", "启动.bat", "卸载.bat", "README.md", "app.ico")
+# 资源管理器文件图标（header.ico / source.ico）随分享包放在安装根目录
+EXPLORER_ICONS = tuple(dict.fromkeys(file_colors.EXPLORER_ICON_FILES.values()))
+SHARE_FILES = ("CppStudio.exe", "启动.bat", "卸载.bat", "README.md", "app.ico") + EXPLORER_ICONS
 SHARE_DIRS = ("dist/CppStudio", "toolchain/MinGW64", "themes", "plugins", "output")
 
 # 分享包内 settings.json：脱敏（不含本机用户名/路径），默认临时控制台 + 5.11 白底配色
@@ -198,6 +203,7 @@ def verify_zip() -> None:
         raise SystemExit("分享包 settings.json 与脱敏默认值不一致: %s" % diff)
     must = {"%s/CppStudio.exe" % SHARE_TOP, settings_name,
             "%s/dist/CppStudio/CppStudio.exe" % SHARE_TOP,
+            *("%s/%s" % (SHARE_TOP, n) for n in EXPLORER_ICONS),
             "%s/plugins/sample_header/plugin.json" % SHARE_TOP,
             "%s/plugins/sample_header/plugin.py" % SHARE_TOP}
     missing = must - names

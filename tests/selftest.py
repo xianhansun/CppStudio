@@ -960,24 +960,124 @@ def test_associations():
 
 
 def _test_associations_body():
+    from PySide6.QtGui import QIcon
+
+    def ico_primary(name):
+        ic = QIcon(str(ROOT / name))
+        if ic.isNull():
+            return ""
+        img = ic.pixmap(48, 48).toImage()
+        if img.isNull():
+            return ""
+        red = blue = 0
+        for y in range(img.height()):
+            for x in range(img.width()):
+                c = img.pixelColor(x, y)
+                if c.alpha() < 60:
+                    continue
+                if c.red() > max(c.green(), c.blue()) + 30:
+                    red += 1
+                elif c.blue() > max(c.red(), c.green()) + 30:
+                    blue += 1
+        if red > 50 and blue == 0:
+            return "red"
+        if blue > 50 and red == 0:
+            return "blue"
+        return "other"
+
+    check((ROOT / "header.ico").is_file() and (ROOT / "source.ico").is_file() and
+          ico_primary("header.ico") == "red" and ico_primary("source.ico") == "blue",
+          "资源管理器图标资源：header.ico 红色 C++ 牌 / source.ico 蓝色 C++ 牌，多尺寸 ICO 可加载")
+    # 图标对外接口 v1 冻结：公开函数 / 键列表齐全，文件名统一来自 file_colors（两模块不各写一份）
+    import file_colors as fc
+    import icons
+    try:
+        icons.explorer_file_pixmap("green", 16)
+        _bad_kind = False
+    except ValueError:
+        _bad_kind = True
+    check(icons.ICON_API_VERSION == "1" and
+          all(hasattr(icons, n) for n in icons.__all__) and
+          len(icons.__all__) == len(set(icons.__all__)) and
+          all(callable(getattr(icons, n)) for n in icons.__all__
+              if n not in ("ICON_API_VERSION", "TOOL_ICON_KEYS")) and
+          "compile" in icons.TOOL_ICON_KEYS and
+          not hasattr(icons, "write_file_ico") and not hasattr(icons, "write_ico") and
+          not hasattr(icons, "file_type_pixmap"),
+          "图标对外接口 v1 冻结：__all__ 公开函数齐全、工具栏键公开，旧混合接口已移除")
+    check(associations.ICON_FILES == {
+              associations.PROGID: fc.EXPLORER_ICON_FILES[fc.BLUE],
+              associations.HEADER_PROGID: fc.EXPLORER_ICON_FILES[fc.RED]} and
+          _bad_kind and
+          icons.explorer_file_pixmap(fc.RED, 16).width() == 16 and
+          icons.file_tab_pixmap(fc.RED, 16).width() == 16 and
+          not icons.file_tab_icon(fc.RED).isNull() and
+          not icons.file_tab_icon(None).isNull(),
+          "图标接口分工：关联模块从 file_colors 取图标文件名；资源管理器接口仅接受红/蓝，标签图标互不混用")
+    check(set(associations.EXTENSIONS) ==
+          set(associations.HEADER_EXTS) | set(associations.SOURCE_EXTS) and
+          all(associations.progid_for_ext(e) == associations.HEADER_PROGID
+              for e in associations.HEADER_EXTS) and
+          all(associations.progid_for_ext(e) == associations.PROGID
+              for e in associations.SOURCE_EXTS),
+          "关联映射：头文件 → CppStudio.Header（红），源文件 → CppStudio.Source（蓝）")
+    def openwith_cppstudio():
+        """列出当前 FileExts\\<ext>\\OpenWithList 中含 CppStudio.exe 的扩展名。"""
+        import winreg
+        found = []
+        for ext in associations.EXTENSIONS:
+            try:
+                with winreg.OpenKey(
+                        winreg.HKEY_CURRENT_USER,
+                        associations.USER_CHOICE_ROOT + "\\" + ext + r"\OpenWithList") as k:
+                    i = 0
+                    while True:
+                        try:
+                            n, v, _t = winreg.EnumValue(k, i); i += 1
+                        except OSError:
+                            break
+                        if (n.lower() != "mrulist" and isinstance(v, str)
+                                and v.lower() == "cppstudio.exe"):
+                            found.append(ext)
+                            break
+            except OSError:
+                pass
+        return found
+
     run_cli(["--restore"])
     p, a = run_cli(["--associate"])
-    check(isinstance(a, dict) and a.get("verified"), "写入 HKCU 关联并校验")
+    check(isinstance(a, dict) and a.get("verified") and a.get("icons_verified")
+          and a.get("openwith_registered"),
+          "写入 HKCU 关联并校验（ProgID、DefaultIcon 与 OpenWithList）")
     p, st = run_cli(["--assoc-status"])
     if isinstance(st, dict):
-        check(all(st[e]["progid"] == associations.PROGID for e in associations.EXTENSIONS),
-              "6 个 C/C++ 扩展名 ProgID 正确")
+        check(all(st[e]["progid"] == associations.PROGID_BY_EXT[e]
+                  for e in associations.EXTENSIONS),
+              "%d 个 C/C++ 扩展名 ProgID 正确（头文件 CppStudio.Header / 源文件 CppStudio.Source）"
+              % len(associations.EXTENSIONS))
+
+        def icon_ok(e):
+            name = "header.ico" if e in associations.HEADER_EXTS else "source.ico"
+            return (str(ROOT / name).lower() in (st[e].get("icon") or "").lower() and
+                    str(ROOT).lower() in (st[e].get("command") or "").lower())
+
+        check(all(icon_ok(e) for e in associations.EXTENSIONS),
+              "各扩展名 DefaultIcon 指向 header.ico / source.ico，打开命令指向本目录")
+        check(len(openwith_cppstudio()) == len(associations.EXTENSIONS),
+              "资源管理器 OpenWithList 已登记全部扩展名的 CppStudio.exe（Win11 不回落「选择应用」）")
         check(".dev" not in st, "未关联 .dev 工程文件")
     run_cli(["--restore"])
     p, st2 = run_cli(["--assoc-status"])
-    check(isinstance(st2, dict) and all(st2[e]["progid"] != associations.PROGID
-                                        for e in associations.EXTENSIONS), "解除关联并还原")
+    check(isinstance(st2, dict) and all(st2[e]["progid"] not in associations.PROGIDS
+                                        for e in associations.EXTENSIONS) and
+          openwith_cppstudio() == [], "解除关联并还原（含清理 OpenWithList 本软件条目）")
     p, ur0 = run_cli(["--uninstall"])
     check(isinstance(ur0, dict) and ur0.get("ok") and ur0.get("uninstall")
           and ur0.get("registry_only") and ur0.get("manual_delete"),
           "--uninstall 返回卸载清理报告（仅注册表 + 手动删除目录）")
     check(isinstance(ur0, dict) and not ur0.get("progid_exists")
-          and ur0.get("remaining") == [], "--uninstall 后无注册表残留")
+          and ur0.get("remaining") == [] and openwith_cppstudio() == [],
+          "--uninstall 后无注册表残留（含 OpenWithList 清理）")
     # 备份文件丢失时仍须能清理：模拟器收到分享包后误删备份的情形
     bk = ROOT / "associations_backup.json"
     hidden = ROOT / "build" / "associations_backup_hidden.json"
@@ -990,12 +1090,14 @@ def _test_associations_body():
         check(isinstance(ur, dict) and ur.get("ok") and ur.get("backup_available") is False,
               "备份丢失时 --uninstall 仍能清理注册表")
         check(isinstance(ur, dict) and ur.get("progid_removed") is True
-              and not ur.get("progid_exists") and ur.get("remaining") == [],
-              "ProgID 整棵子树自底向上删除 + 6 个默认值清空")
+              and not ur.get("progid_exists") and ur.get("remaining") == [] and
+              ur.get("progids_remaining") == [],
+              "两棵 ProgID 子树（Source/Header）自底向上删除 + 全部扩展名默认值清空")
         p, st4 = run_cli(["--assoc-status"])
-        check(isinstance(st4, dict) and all(st4[e]["progid"] != associations.PROGID
-                                            for e in associations.EXTENSIONS),
-              "卸载后 6 个扩展名不再指向 CppStudio.Source")
+        check(isinstance(st4, dict) and
+              all(st4[e]["progid"] not in associations.PROGIDS
+                  for e in associations.EXTENSIONS),
+              "卸载后全部 C/C++ 扩展名不再指向 CppStudio.Source / CppStudio.Header")
         p, ur2 = run_cli(["--uninstall"])
         check(isinstance(ur2, dict) and ur2.get("ok") and not ur2.get("progid_exists"),
               "重复卸载幂等（无残留、无报错）")
@@ -1027,8 +1129,10 @@ def _test_associations_body():
         pass
     run_cli(["--associate"])   # 最终交付状态：保持关联
     p, st3 = run_cli(["--assoc-status"])
-    check(isinstance(st3, dict) and all(st3[e]["progid"] == associations.PROGID
-                                        for e in associations.EXTENSIONS), "交付状态：关联已启用")
+    check(isinstance(st3, dict) and
+          all(st3[e]["progid"] == associations.PROGID_BY_EXT[e]
+              for e in associations.EXTENSIONS),
+          "交付状态：关联已启用（头文件红图标 / 源文件蓝图标）")
 
 
 # ---------------- 6. 启动器快速路径 / 启动耗时 / P0 回归 ----------------
@@ -1640,8 +1744,18 @@ def _hardening_body(tmp, QFileDialog, QInputDialog, QMessageBox, contextlib, io)
     check(associations._user_choice_overrides(
               {".cpp": {"user_choice": "Old.App"}, ".c": {"user_choice": ""},
                ".h": {"user_choice": associations.PROGID}}, (".cpp", ".c", ".h")) == [".cpp"]
+          and associations._legacy_header_user_choice(
+              {".h": {"user_choice": associations.PROGID},
+               ".hpp": {"user_choice": associations.HEADER_PROGID}}, (".h", ".hpp")) == [".h"]
           and isinstance(associations.user_choice(".cpp"), str),
-          "UserChoice 被其它程序占用时识别为需用户手动设置，不误报已生效")
+          "UserChoice 被其它程序占用时识别为需用户手动设置，不误报已生效；旧 ProgID 锁定头文件被单独提示")
+    check(associations._icon_value_matches(
+              '"%s",0' % (ROOT / "header.ico"), ROOT / "header.ico") and
+          associations._icon_value_matches(
+              "%s,0" % (ROOT / "source.ico"), ROOT / "source.ico") and
+          not associations._icon_value_matches(
+              '"%s",0' % mw.assoc_exe(), ROOT / "header.ico"),
+          "DefaultIcon 校验兼容带/不带引号的路径，并拒绝仍指向可执行文件的旧图标")
 
     # ---- 样式对话框 / 主题接口 ----
     check(sd._luma("#FFFFFF") > 200 and sd._luma("#000000") == 0 and
@@ -2642,6 +2756,240 @@ def _robustness_review_body(tmp, applog):
     APP.processEvents()
 
 
+def test_file_colors():
+    """按文件扩展名区分标签颜色：头文件固定红 / 登记源文件蓝 / 其余不着色，动态同步。"""
+    print("\n=== 20. 文件标签颜色（按扩展名）===")
+    from PySide6.QtGui import QColor
+    from PySide6.QtWidgets import QFileDialog, QInputDialog
+    import file_colors as fc
+
+    def norm(hexstr):
+        return str(hexstr or "").lower()
+
+    def is_red(hexstr):
+        c = QColor(hexstr)
+        return c.red() > max(c.green(), c.blue())
+
+    def is_blue(hexstr):
+        c = QColor(hexstr)
+        return c.blue() > max(c.red(), c.green())
+
+    # ---- 1) 规则表：头文件固定红色，源文件蓝色，红色绝不落到非头文件 ----
+    hdrs = (".h", ".hpp", ".hh", ".hxx", ".h++", ".H", ".HPP", ".HH", ".HXX")
+    srcs = (".c", ".cpp", ".cc", ".cxx", ".C", ".CPP", ".CC", ".CXX")
+    check(all(fc.color_kind("file" + e) == fc.RED for e in hdrs),
+          "头文件扩展名（.h/.hpp/.hh/.hxx/.h++，大小写不敏感）映射为红色")
+    check(all(fc.color_kind("file" + e) == fc.BLUE for e in srcs),
+          "源文件扩展名（.c/.cpp/.cc/.cxx，大小写不敏感）映射为蓝色")
+    check(set(fc.HEADER_EXTENSIONS).isdisjoint(fc.SOURCE_EXTENSIONS) and
+          all(e in fc.HEADER_EXTENSIONS
+              for e, c in fc.EXTENSION_COLORS.items() if c == fc.RED),
+          "映射表校验：头/源扩展名集合不相交，红色只属于头文件扩展名")
+    check(all(fc.color_kind(n) is None for n in
+              ("readme.txt", "data.json", "Makefile", "a.hpp.bak", "b.h.orig", "noext")) and
+          fc.tab_text_color(None, dark=True, selected=False) is None,
+          "未登记扩展名不着色（.txt/.json/无扩展名/非头文件多后缀均不会变红）")
+    check(fc.color_kind("a.tar.h") == fc.RED and
+          fc.color_kind(Path("dir") / "x.HPP") == fc.RED,
+          "多后缀按最后后缀判定，Path 对象同样适用")
+    check(all(is_red(fc.tab_text_color(fc.RED, dark=d, selected=s))
+              for d in (False, True) for s in (False, True)) and
+          all(is_blue(fc.tab_text_color(fc.BLUE, dark=d, selected=s))
+              for d in (False, True) for s in (False, True)),
+          "暗/亮主题 × 选中/未选中的红色、蓝色阶保持红/蓝主通道语义")
+    check(all(is_red(fc.tab_icon_color(fc.RED, dark=d)) and
+              is_blue(fc.tab_icon_color(fc.BLUE, dark=d)) and
+              fc.tab_icon_color(None, dark=d) is None
+              for d in (False, True)) and
+          fc.tab_icon_color(fc.RED, dark=True) != fc.tab_icon_color(fc.RED, dark=False) and
+          fc.tab_icon_color(fc.BLUE, dark=True) != fc.tab_icon_color(fc.BLUE, dark=False) and
+          is_red(fc.explorer_icon_color(fc.RED)) and
+          is_blue(fc.explorer_icon_color(fc.BLUE)) and
+          fc.explorer_icon_color(None) is None,
+          "文件图标主体色：头文件红 / 源文件蓝（暗亮各一档 + 资源管理器独立配色），未登记无红蓝色")
+    # ---- 1b) 接口与配色固化（v1 冻结，2026-12-22 确认）：改名 / 改色 / 改文件名都会在此报警 ----
+    frozen_palettes = {
+        fc.RED: {"base": "#D64545", "accent": "#FFC9B8", "dot": "#FFE6DE"},
+        fc.BLUE: {"base": "#2E6EA8", "accent": "#3FC1C9", "dot": "#7FE3E8"},
+    }
+    check(fc.EXPLORER_ICON_PALETTES == frozen_palettes and
+          fc.EXPLORER_GRADIENT_DARKEN == 185 and
+          fc.EXPLORER_ICON_FILES == {fc.RED: "header.ico", fc.BLUE: "source.ico"} and
+          fc.EXPLORER_ICON_COLORS == {fc.RED: "#D64545", fc.BLUE: "#2E6EA8"},
+          "资源管理器图标配色 v1 冻结：红/蓝色板、渐变系数与文件名固定")
+    _pal = fc.explorer_icon_palette(fc.RED)
+    _pal["base"] = "#000000"
+    check(fc.explorer_icon_palette(fc.RED) == frozen_palettes[fc.RED] and
+          fc.explorer_icon_palette(fc.BLUE) == frozen_palettes[fc.BLUE] and
+          fc.explorer_icon_palette(None) is None,
+          "explorer_icon_palette 返回副本（外部改写不污染冻结配色），未登记返回 None")
+    check(all(n in fc.__all__ for n in (
+              "RED", "BLUE", "HEADER_EXTENSIONS", "SOURCE_EXTENSIONS", "EXTENSION_COLORS",
+              "TAB_TEXT_COLORS", "TAB_ICON_COLORS", "EXPLORER_ICON_FILES",
+              "EXPLORER_ICON_PALETTES", "EXPLORER_ICON_COLORS", "EXPLORER_GRADIENT_DARKEN",
+              "extension_of", "color_kind", "tab_text_color", "tab_icon_color",
+              "explorer_icon_color", "explorer_icon_palette")) and
+          all(hasattr(fc, n) for n in fc.__all__) and len(fc.__all__) == len(set(fc.__all__)),
+          "file_colors 对外接口清单 __all__ 完整、无重名且全部可解析")
+
+    # ---- 2) 主窗口标签实际着色 + 切换/编辑/主题/拖动/另存/新建同步 ----
+    tmp = Path(tempfile.mkdtemp(prefix="cppstudio_selftest_colors_"))
+    win = None
+    try:
+        names = ("main.cpp", "util.h", "lib.hpp", "extra.hh", "types.hxx", "notes.txt")
+        for n in names:
+            (tmp / n).write_text("int main(){return 0;}\n", encoding="utf-8")
+        win = MainWindow(settings=mw.fresh_settings(), persist_window=False)
+        for n in names:
+            win.open_file(tmp / n, ask=False)
+        bar = win.tabs.tabBar()
+        dark = win.settings["ui_theme"] == "暗色"
+        fallback = "#e6e6e6" if dark else "#202020"
+
+        def idx_of(name):
+            for i in range(win.tabs.count()):
+                if win.tabs.widget(i).doc.path.name == name:
+                    return i
+            return -1
+
+        def color_of(name):
+            i = idx_of(name)
+            return norm(bar.tabTextColor(i).name()) if i >= 0 else ""
+
+        def icon_kind(name):
+            """读取标签图标 16x16 像素，按主通道判定图标类别（red / blue / neutral / none）。"""
+            i = idx_of(name)
+            if i < 0:
+                return "missing"
+            ic = bar.tabIcon(i)
+            if ic.isNull():
+                return "none"
+            img = ic.pixmap(16, 16).toImage()
+            red = blue = 0
+            for y in range(img.height()):
+                for x in range(img.width()):
+                    c = img.pixelColor(x, y)
+                    if c.alpha() < 60:
+                        continue
+                    if c.red() > max(c.green(), c.blue()) + 30:
+                        red += 1
+                    elif c.blue() > max(c.red(), c.green()) + 30:
+                        blue += 1
+            if red > 20 and blue == 0:
+                return fc.RED
+            if blue > 20 and red == 0:
+                return fc.BLUE
+            if red == 0 and blue == 0:
+                return "neutral"
+            return "mixed"
+
+        def all_icons_match():
+            for i in range(win.tabs.count()):
+                d = win.tabs.widget(i).doc
+                exp = fc.color_kind(d.path) or "neutral"
+                if icon_kind(d.path.name) != exp:
+                    return False
+            return True
+
+        def all_colors_match():
+            cur = win.tabs.currentIndex()
+            is_dark = win.settings["ui_theme"] == "暗色"
+            fb = "#e6e6e6" if is_dark else "#202020"
+            for i in range(win.tabs.count()):
+                d = win.tabs.widget(i).doc
+                kind = fc.color_kind(d.path)
+                exp = fc.tab_text_color(kind, dark=is_dark, selected=(i == cur))
+                if exp is None:
+                    exp = "#FFFFFF" if i == cur else fb
+                if bar.tabTextColor(i).name().lower() != exp.lower():
+                    return False
+            return True
+
+        sel_hdr = norm(fc.tab_text_color(fc.RED, dark=dark, selected=False))
+        sel_hdr_on = norm(fc.tab_text_color(fc.RED, dark=dark, selected=True))
+        sel_src = norm(fc.tab_text_color(fc.BLUE, dark=dark, selected=False))
+        check(all(color_of(n) == sel_hdr for n in names[1:5]) and
+              color_of("main.cpp") == sel_src,
+              "打开后标签着色：头文件红、源文件蓝（当前标签之外均为未选中态）")
+        check(color_of("notes.txt") == "#ffffff" and
+              win.tabs.currentIndex() == idx_of("notes.txt"),
+              "未登记扩展名保持主题选中文字色（白色），不被红/蓝覆盖")
+        check(all(icon_kind(n) == fc.RED for n in names[1:5]) and
+              icon_kind("main.cpp") == fc.BLUE and icon_kind("notes.txt") == "neutral" and
+              all_icons_match(),
+              "打开后文件图标着色：头文件红色 H 图标、源文件蓝色 C 图标、未登记灰白文档图标")
+
+        win.tabs.setCurrentIndex(idx_of("util.h"))
+        check(color_of("util.h") == sel_hdr_on and is_red(color_of("util.h")) and
+              icon_kind("util.h") == fc.RED and icon_kind("main.cpp") == fc.BLUE and
+              color_of("main.cpp") == sel_src and
+              color_of("notes.txt") == fallback,
+              "切换标签：选中头文件使用红色浅色阶与红色图标，源文件仍蓝、未登记回主题前景色")
+
+        win.editor().setPlainText("int main(){return 1;}\n")
+        check(win.tabs.tabText(bar.currentIndex()).endswith(" *") and
+              color_of("util.h") == sel_hdr_on and icon_kind("util.h") == fc.RED,
+              "编辑出现 * 标记后文字颜色与文件图标保持不变")
+
+        win.set_ui_theme("亮色")
+        l_hdr = norm(fc.tab_text_color(fc.RED, dark=False, selected=False))
+        l_hdr_sel = norm(fc.tab_text_color(fc.RED, dark=False, selected=True))
+        l_src = norm(fc.tab_text_color(fc.BLUE, dark=False, selected=False))
+        check(color_of("util.h") == l_hdr_sel and color_of("lib.hpp") == l_hdr and
+              color_of("main.cpp") == l_src and color_of("notes.txt") == "#202020" and
+              all_colors_match() and is_red(l_hdr_sel) and is_blue(l_src),
+              "切换亮色主题：全部标签切换到亮色红/蓝色阶，未登记用亮色前景色")
+        bbar, bcur = win.bottom_tabs.tabBar(), win.bottom_tabs.currentIndex()
+        check(all(bbar.tabTextColor(i).name() == ("#ffffff" if i == bcur else "#202020")
+                  for i in range(win.bottom_tabs.count())),
+              "底部输出面板标签保持原主题配色（未选中前景色 / 选中白色）")
+        check(all_icons_match() and
+              all(icon_kind(n) == (fc.RED if n in names[1:5] else
+                                   fc.BLUE if n == "main.cpp" else "neutral")
+                  for n in names) and
+              all(bbar.tabIcon(i).isNull() for i in range(win.bottom_tabs.count())),
+              "切换亮色主题后图标仍按红/蓝/中性分类，底部输出面板标签不带文件图标")
+        win.set_ui_theme("暗色")
+
+        win.tabs.setCurrentIndex(0)
+        bar.moveTab(0, 3)
+        APP.processEvents()
+        check(all_colors_match() and all_icons_match() and
+              color_of("main.cpp") == norm(fc.tab_text_color(fc.BLUE, dark=True, selected=True)) and
+              all(color_of(n) == sel_hdr for n in ("util.h", "lib.hpp")) and
+              icon_kind("main.cpp") == fc.BLUE and icon_kind("util.h") == fc.RED,
+              "拖动标签后文字色与图标跟随对应文件，不因索引变化串色")
+
+        # 另存为 .h：扩展名变化后颜色从未着色变为红色
+        win.tabs.setCurrentIndex(idx_of("notes.txt"))
+        before_as = color_of("notes.txt")
+        target = tmp / "converted.h"
+        old_gsf, old_gi = QFileDialog.getSaveFileName, QInputDialog.getItem
+        QFileDialog.getSaveFileName = lambda *a, **k: (str(target), "*.h")
+        QInputDialog.getItem = lambda *a, **k: ("UTF-8 无 BOM", True)
+        try:
+            saved = win.save_as()
+        finally:
+            QFileDialog.getSaveFileName, QInputDialog.getItem = old_gsf, old_gi
+        check(saved is True and before_as == "#ffffff" and
+              win.doc().path.name == "converted.h" and
+              color_of("converted.h") == norm(fc.tab_text_color(fc.RED, dark=True, selected=True)) and
+              icon_kind("converted.h") == fc.RED,
+              "另存为 .h 后标签颜色与图标随新扩展名实时变为红色")
+
+        win.new_file()
+        check(win.doc().untitled and win.tabs.tabText(win.tabs.currentIndex()) == "untitled.cpp"
+              and color_of("untitled.cpp") ==
+              norm(fc.tab_text_color(fc.BLUE, dark=True, selected=True)) and
+              icon_kind("untitled.cpp") == fc.BLUE,
+              "新建未命名 .cpp 标签按蓝色文字与蓝色图标显示")
+    finally:
+        if win is not None:
+            win.close()
+        APP.processEvents()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     test_encoding(); test_compiler(); test_exercises(); test_debug(); test_ctrl_wheel()
     test_editor_features(); test_gutter_drag(); test_window_state(); test_save_and_reveal()
@@ -2650,6 +2998,7 @@ def main():
     test_hardening()
     test_scrollbars(); test_plugins(); test_encoding_convert(); test_encoding_mixed()
     test_robustness_review()
+    test_file_colors()
     test_style(); test_packaged(); test_std_and_cleanup()
     test_single_instance_and_tabs()
     test_associations(); test_launcher_fastpath(); test_startup_and_p0()
