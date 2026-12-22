@@ -1,0 +1,86 @@
+; ============================================================================
+; CppStudio 暗色主题样式文件（新 DEV / 新编译软件）
+; Version    : 2.1
+; 基准参数  : 基准样式.syntax（Dev-C++ 5.11 用户样式，变量结构一致）
+; 参考依据  : 编辑器属性→语法（样式配置截图）+ 暗色代码实际展示效果截图
+; 文件编码  : UTF-8 无 BOM；行尾 CRLF
+; 颜色记法  : VCL TColor(BGR) —— $00BBGGRR 或十进制整数；clWhite 等为 VCL 常量名
+; 变量结构  : 语法属性 = 前景, 背景, 黑体, 斜体, 下划线
+;             组件状态 = 前景, 背景
+; 视觉层级  : 背景 #171717 / 行号栏 #001111 + #80FFFF / 语法属性 14 项 /
+;             组件状态 6 项（选中文本、行号栏、断点、错误行、活动断点、折叠线）
+; ============================================================================
+
+; ---------- [1] 原始参数区：变量结构与基准样式.syntax 完全一致，勿改键名 ----------
+[Editor.Custom]
+Assembler=$00FF9C00, $00171717, 0, 0, 0
+Character=$00FB32C7, $00171717, 0, 0, 0
+Comment=$0078AB6D, $00171717, 0, 0, 0
+Float=$00DBDB00, $00171717, 0, 0, 0
+Hexadecimal=$00C9DEEE, $00171717, 0, 0, 0
+Identifier=$00FFA644, $00171717, 0, 0, 0
+Illegal Char=clWhite, $00096105, 0, 0, 0
+Number=$00AFFB4A, $00171717, 0, 0, 0
+Octal=$00C9DEEE, $00171717, 0, 0, 0
+Preprocessor=$00FC75FF, $00171717, 0, 0, 0
+Reserved Word=$00448AFF, $00171717, 0, 0, 0
+Space=clWhite, $00171717, 0, 0, 0
+String=$000053FF, $00171717, 0, 0, 0
+Symbol=$00EAEAEA, $00171717, 0, 0, 0
+Selected text=16777215, 1859406
+Gutter=16777088, 1118464
+Breakpoints=0, 44353
+Error line=16777215, 2498754
+Active breakpoints=16777215, 10063360
+Folding lines=10855845, 1513239
+
+; ---------- [2] 组件状态区：复现「编辑器属性→语法」对话框当前状态 ----------
+[Style.Params]
+Preset=CppStudio_Dark
+SelectedAttribute=Assembler
+ForegroundCustom=1
+ForegroundColor=$00FF9C00
+BackgroundCustom=1
+BackgroundColor=$00171717
+Bold=0
+Italic=0
+Underline=0
+UseSyntaxHighlighting=1
+Extensions=c;cpp;h;hpp;cc;cxx;cp;hp;rh;fx;inl;tcc;win;;
+FontName=Courier New
+FontSize=11
+AttributeCount=14
+StateCount=6
+
+; ---------- [3] 样式自定义修改区域 (Style Customization Area) ----------
+; 仅列出关键样式参数；变量名与 [Editor.Custom] 一致，值结构一致。
+; 此区覆盖 [Editor.Custom] 同名项，修改后即时预览，「导出栏」可写回完整配置。
+[Editor.Custom.Modify]
+Reserved Word=$00448AFF, $00171717, 0, 0, 0
+Comment=$0078AB6D, $00171717, 0, 0, 0
+String=$000053FF, $00171717, 0, 0, 0
+Preprocessor=$00FC75FF, $00171717, 0, 0, 0
+Identifier=$00FFA644, $00171717, 0, 0, 0
+Number=$00AFFB4A, $00171717, 0, 0, 0
+Symbol=$00EAEAEA, $00171717, 0, 0, 0
+Space=clWhite, $00171717, 0, 0, 0
+Selected text=16777215, 1859406
+Gutter=16777088, 1118464
+Breakpoints=0, 44353
+Error line=16777215, 2498754
+Active breakpoints=16777215, 10063360
+Folding lines=10855845, 1513239
+
+; ---------- [4] 导出栏 (Export Bar) ----------
+; 与样式自定义面板底部「导出栏」一一对应；导出时按本段设置写回 .syntax 文件。
+[Export]
+Format=Dev-C++ 5.11 .syntax
+Directory=themes
+FileName=CppStudio_Dark.syntax
+IncludeModifyArea=1
+IncludeExportBar=1
+IncludeParams=1
+ColorNotation=BGR
+LineEnding=CRLF
+Encoding=UTF-8
+LastExport=-

@@ -1,0 +1,32 @@
+.venv/
+.cache/
+.tmp/
+.pyinstaller/
+build/
+dist/
+dist_new/
+build_new*/
+toolchain/
+output/
+logs/
+selftest_data/
+settings.json
+settings.json.tmp
+associations_backup.json
+associations_backup_hidden.json
+__pycache__/
+*.pyc
+*.spec.bak
+
+# 构建产物与发布包（源码仓库不跟踪二进制，Release 单独上传）
+CppStudio.exe
+CppStudio_分享版.zip
+uninstall_report.json
+
+# 本机配置 / 编辑器 / 系统杂项
+.idea/
+.vscode/
+.pytest_cache/
+Thumbs.db
+Desktop.ini
+.DS_Store

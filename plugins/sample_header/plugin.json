@@ -1,0 +1,9 @@
+{
+  "id": "sample_header",
+  "name": "示例插件：插入文件头注释",
+  "version": "1.0.0",
+  "api_version": "1",
+  "entry": "plugin.py",
+  "description": "在「插件」菜单添加动作：向当前编辑区开头插入一行带文件名与调用次数的注释，并演示插件私有设置存储。",
+  "default_enabled": false
+}
