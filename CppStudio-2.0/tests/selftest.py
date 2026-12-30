@@ -578,7 +578,14 @@ def test_gutter_drag():
     print("\n=== 6c. 行号栏左键拖动双向选行 / 单击断点 / 右键菜单 ===")
     e = CodeEditor()
     e.setPlainText("".join("s%03d\n" % i for i in range(1, 121)))
-    a, lh = e.area, e.fontMetrics().height()
+    # Use the actual text layout, including font fallback and screen scaling.
+    e.resize(700, 650)
+    e.show()
+    APP.processEvents()
+    a = e.area
+    def line_y(line):
+        cursor = QTextCursor(e.document().findBlockByNumber(line - 1))
+        return e.cursorRect(cursor).center().y()
 
     def mev(t, y, buttons, button, x=3):
         return QMouseEvent(t, QPointF(x, y), QPointF(x, y), button, buttons,
@@ -593,29 +600,29 @@ def test_gutter_drag():
           "右键恢复标准菜单策略，选行改由左键负责")
     got = []
     e.breakpoint_toggled.connect(got.append)
-    a.mousePressEvent(mev(QMouseEvent.Type.MouseButtonPress, lh * 10,
+    a.mousePressEvent(mev(QMouseEvent.Type.MouseButtonPress, line_y(10),
                           Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
     check(QWidget.mouseGrabber() is a and not a.is_dragging(),
           "左键按下即捕获鼠标，但尚未进入拖动")
-    a.mouseMoveEvent(mev(QMouseEvent.Type.MouseMove, lh * 10 + 2,
+    a.mouseMoveEvent(mev(QMouseEvent.Type.MouseMove, line_y(10) + 2,
                          Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
     check(not a.is_dragging() and e.gutter_drag_range is None,
           "阈值内抖动不误触发选行")
-    a.mouseReleaseEvent(mev(QMouseEvent.Type.MouseButtonRelease, lh * 10 + 2,
+    a.mouseReleaseEvent(mev(QMouseEvent.Type.MouseButtonRelease, line_y(10) + 2,
                             Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
     check(got == [10] and QWidget.mouseGrabber() is None,
           "左键单击（不拖动）切换断点并释放捕获")
 
-    a.mousePressEvent(mev(QMouseEvent.Type.MouseButtonPress, lh * 10,
+    a.mousePressEvent(mev(QMouseEvent.Type.MouseButtonPress, line_y(10),
                           Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
     # x=120 模拟指针横向漂移到编辑区，捕获后事件仍送回行号栏
-    a.mouseMoveEvent(mev(QMouseEvent.Type.MouseMove, lh * 4,
+    a.mouseMoveEvent(mev(QMouseEvent.Type.MouseMove, line_y(4),
                          Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, 120))
     check(a.is_dragging() and e.gutter_drag_range == (4, 10) and sel() == (4, 10),
           "向上拖动：起始行到结束行整行选中")
     check(e.textCursor().position() < e.textCursor().anchor(),
           "向上拖动保留选区方向（光标在首行）")
-    a.mouseMoveEvent(mev(QMouseEvent.Type.MouseMove, lh * 16,
+    a.mouseMoveEvent(mev(QMouseEvent.Type.MouseMove, line_y(16),
                          Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton, 120))
     check(e.gutter_drag_range == (10, 16) and sel() == (10, 16),
           "反向向下拖动同样以起始行为锚点选中 10-16 行")
@@ -656,15 +663,17 @@ def test_gutter_drag():
     a.contextMenuEvent(cme)
     QTest.qWait(120)
     check(shown == [True] and cme.isAccepted(), "行号栏右键转发为编辑器标准菜单")
-    # 边框 2px 处的左键按下转发到行号栏（先显示以得到真实的行号栏几何）
+    # 使用行号栏左侧紧邻边框的实际坐标。
     e.show(); APP.processEvents()
-    p = QPointF(1, lh * 3)
+    e.verticalScrollBar().setValue(0)
+    APP.processEvents()
+    p = QPointF(a.geometry().left() - 1, line_y(3))
     e.mousePressEvent(QMouseEvent(QMouseEvent.Type.MouseButtonPress, p, p,
                                   Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton,
                                   Qt.KeyboardModifier.NoModifier))
     check(QWidget.mouseGrabber() is a and e.gutter_drag_range is None,
           "窗口左边框内左键也算行号栏按下")
-    a.mouseReleaseEvent(mev(QMouseEvent.Type.MouseButtonRelease, lh * 3,
+    a.mouseReleaseEvent(mev(QMouseEvent.Type.MouseButtonRelease, line_y(3),
                             Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton))
     e.close()
 
@@ -686,11 +695,14 @@ def test_window_state():
         check(w.window_state_restored and
               (w.geometry().x(), w.geometry().y(), w.geometry().width(),
                w.geometry().height()) == (120, 90, 1000, 640), "启动时恢复已保存的窗口状态")
-        w.resize(940, 620); w.move(150, 110)
-        w.show(); APP.processEvents(); w.close()
+        w.show(); APP.processEvents()
+        # move() positions the outer frame, but saved geometry is the client rect.
+        w.setGeometry(150, 110, 940, 620)
+        APP.processEvents()
+        w.close()
         saved = json.loads(probe.read_text(encoding="utf-8"))["window_geometry"]
         check(saved["width"] == 940 and saved["height"] == 620 and
-              saved["x"] == 150, "关闭时保存当前窗口位置与大小")
+              saved["x"] == 150 and saved["y"] == 110, "关闭时保存当前窗口位置与大小")
         w2 = MainWindow(persist_window=False)          # 等价于下次启动
         check(w2.window_state_restored and
               (w2.geometry().x(), w2.geometry().y(), w2.geometry().width(),
@@ -944,198 +956,11 @@ def test_associations():
     print("\n=== 8. 注册表 C/C++ 源文件打开方式关联 ===")
     if not EXE.is_file():
         check(False, "打包版存在（关联目标）"); return
-    # 保护用户原有备份：自测反复关联/解除，结束时还原首份备份原文
-    bk = ROOT / "associations_backup.json"
-    saved = bk.read_bytes() if bk.is_file() else None
-    try:
-        _test_associations_body()
-    finally:
-        if saved is not None:
-            try:
-                if not bk.is_file() or bk.read_bytes() != saved:
-                    bk.parent.mkdir(parents=True, exist_ok=True)
-                    bk.write_bytes(saved)
-            except OSError:
-                pass
+    # The release ZIP is tested separately by portable_registry.py.
+    import registry_isolated
+    registry_isolated.run()
 
 
-def _test_associations_body():
-    from PySide6.QtGui import QIcon
-
-    def ico_primary(name):
-        ic = QIcon(str(ROOT / name))
-        if ic.isNull():
-            return ""
-        img = ic.pixmap(48, 48).toImage()
-        if img.isNull():
-            return ""
-        red = blue = 0
-        for y in range(img.height()):
-            for x in range(img.width()):
-                c = img.pixelColor(x, y)
-                if c.alpha() < 60:
-                    continue
-                if c.red() > max(c.green(), c.blue()) + 30:
-                    red += 1
-                elif c.blue() > max(c.red(), c.green()) + 30:
-                    blue += 1
-        if red > 50 and blue == 0:
-            return "red"
-        if blue > 50 and red == 0:
-            return "blue"
-        return "other"
-
-    check((ROOT / "header.ico").is_file() and (ROOT / "source.ico").is_file() and
-          ico_primary("header.ico") == "red" and ico_primary("source.ico") == "blue",
-          "资源管理器图标资源：header.ico 红色 C++ 牌 / source.ico 蓝色 C++ 牌，多尺寸 ICO 可加载")
-    # 图标对外接口 v1 冻结：公开函数 / 键列表齐全，文件名统一来自 file_colors（两模块不各写一份）
-    import file_colors as fc
-    import icons
-    try:
-        icons.explorer_file_pixmap("green", 16)
-        _bad_kind = False
-    except ValueError:
-        _bad_kind = True
-    check(icons.ICON_API_VERSION == "1" and
-          all(hasattr(icons, n) for n in icons.__all__) and
-          len(icons.__all__) == len(set(icons.__all__)) and
-          all(callable(getattr(icons, n)) for n in icons.__all__
-              if n not in ("ICON_API_VERSION", "TOOL_ICON_KEYS")) and
-          "compile" in icons.TOOL_ICON_KEYS and
-          not hasattr(icons, "write_file_ico") and not hasattr(icons, "write_ico") and
-          not hasattr(icons, "file_type_pixmap"),
-          "图标对外接口 v1 冻结：__all__ 公开函数齐全、工具栏键公开，旧混合接口已移除")
-    check(associations.ICON_FILES == {
-              associations.PROGID: fc.EXPLORER_ICON_FILES[fc.BLUE],
-              associations.HEADER_PROGID: fc.EXPLORER_ICON_FILES[fc.RED]} and
-          _bad_kind and
-          icons.explorer_file_pixmap(fc.RED, 16).width() == 16 and
-          icons.file_tab_pixmap(fc.RED, 16).width() == 16 and
-          not icons.file_tab_icon(fc.RED).isNull() and
-          not icons.file_tab_icon(None).isNull(),
-          "图标接口分工：关联模块从 file_colors 取图标文件名；资源管理器接口仅接受红/蓝，标签图标互不混用")
-    check(set(associations.EXTENSIONS) ==
-          set(associations.HEADER_EXTS) | set(associations.SOURCE_EXTS) and
-          all(associations.progid_for_ext(e) == associations.HEADER_PROGID
-              for e in associations.HEADER_EXTS) and
-          all(associations.progid_for_ext(e) == associations.PROGID
-              for e in associations.SOURCE_EXTS),
-          "关联映射：头文件 → CppStudio.Header（红），源文件 → CppStudio.Source（蓝）")
-    def openwith_cppstudio():
-        """列出当前 FileExts\\<ext>\\OpenWithList 中含 CppStudio.exe 的扩展名。"""
-        import winreg
-        found = []
-        for ext in associations.EXTENSIONS:
-            try:
-                with winreg.OpenKey(
-                        winreg.HKEY_CURRENT_USER,
-                        associations.USER_CHOICE_ROOT + "\\" + ext + r"\OpenWithList") as k:
-                    i = 0
-                    while True:
-                        try:
-                            n, v, _t = winreg.EnumValue(k, i); i += 1
-                        except OSError:
-                            break
-                        if (n.lower() != "mrulist" and isinstance(v, str)
-                                and v.lower() == "cppstudio.exe"):
-                            found.append(ext)
-                            break
-            except OSError:
-                pass
-        return found
-
-    run_cli(["--restore"])
-    p, a = run_cli(["--associate"])
-    check(isinstance(a, dict) and a.get("verified") and a.get("icons_verified")
-          and a.get("openwith_registered"),
-          "写入 HKCU 关联并校验（ProgID、DefaultIcon 与 OpenWithList）")
-    p, st = run_cli(["--assoc-status"])
-    if isinstance(st, dict):
-        check(all(st[e]["progid"] == associations.PROGID_BY_EXT[e]
-                  for e in associations.EXTENSIONS),
-              "%d 个 C/C++ 扩展名 ProgID 正确（头文件 CppStudio.Header / 源文件 CppStudio.Source）"
-              % len(associations.EXTENSIONS))
-
-        def icon_ok(e):
-            name = "header.ico" if e in associations.HEADER_EXTS else "source.ico"
-            return (str(ROOT / name).lower() in (st[e].get("icon") or "").lower() and
-                    str(ROOT).lower() in (st[e].get("command") or "").lower())
-
-        check(all(icon_ok(e) for e in associations.EXTENSIONS),
-              "各扩展名 DefaultIcon 指向 header.ico / source.ico，打开命令指向本目录")
-        check(len(openwith_cppstudio()) == len(associations.EXTENSIONS),
-              "资源管理器 OpenWithList 已登记全部扩展名的 CppStudio.exe（Win11 不回落「选择应用」）")
-        check(".dev" not in st, "未关联 .dev 工程文件")
-    run_cli(["--restore"])
-    p, st2 = run_cli(["--assoc-status"])
-    check(isinstance(st2, dict) and all(st2[e]["progid"] not in associations.PROGIDS
-                                        for e in associations.EXTENSIONS) and
-          openwith_cppstudio() == [], "解除关联并还原（含清理 OpenWithList 本软件条目）")
-    p, ur0 = run_cli(["--uninstall"])
-    check(isinstance(ur0, dict) and ur0.get("ok") and ur0.get("uninstall")
-          and ur0.get("registry_only") and ur0.get("manual_delete"),
-          "--uninstall 返回卸载清理报告（仅注册表 + 手动删除目录）")
-    check(isinstance(ur0, dict) and not ur0.get("progid_exists")
-          and ur0.get("remaining") == [] and openwith_cppstudio() == [],
-          "--uninstall 后无注册表残留（含 OpenWithList 清理）")
-    # 备份文件丢失时仍须能清理：模拟器收到分享包后误删备份的情形
-    bk = ROOT / "associations_backup.json"
-    hidden = ROOT / "build" / "associations_backup_hidden.json"
-    run_cli(["--associate"])
-    try:
-        if bk.is_file():
-            hidden.write_bytes(bk.read_bytes())
-            bk.unlink()
-        p, ur = run_cli(["--uninstall"])
-        check(isinstance(ur, dict) and ur.get("ok") and ur.get("backup_available") is False,
-              "备份丢失时 --uninstall 仍能清理注册表")
-        check(isinstance(ur, dict) and ur.get("progid_removed") is True
-              and not ur.get("progid_exists") and ur.get("remaining") == [] and
-              ur.get("progids_remaining") == [],
-              "两棵 ProgID 子树（Source/Header）自底向上删除 + 全部扩展名默认值清空")
-        p, st4 = run_cli(["--assoc-status"])
-        check(isinstance(st4, dict) and
-              all(st4[e]["progid"] not in associations.PROGIDS
-                  for e in associations.EXTENSIONS),
-              "卸载后全部 C/C++ 扩展名不再指向 CppStudio.Source / CppStudio.Header")
-        p, ur2 = run_cli(["--uninstall"])
-        check(isinstance(ur2, dict) and ur2.get("ok") and not ur2.get("progid_exists"),
-              "重复卸载幂等（无残留、无报错）")
-    finally:
-        if hidden.is_file():
-            bk.write_bytes(hidden.read_bytes())
-            hidden.unlink()
-    try:
-        import winreg
-        hits = []
-        for hk, name in ((winreg.HKEY_CURRENT_USER,
-                          r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
-                         (winreg.HKEY_LOCAL_MACHINE,
-                          r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")):
-            try:
-                with winreg.OpenKey(hk, name) as k:
-                    i = 0
-                    while True:
-                        try:
-                            s = winreg.EnumKey(k, i); i += 1
-                        except OSError:
-                            break
-                        if "cppstudio" in s.lower():
-                            hits.append(s)
-            except OSError:
-                pass
-        check(not hits, "绿色版无安装/卸载注册表项（HKCU + HKLM Uninstall）")
-    except ImportError:
-        pass
-    run_cli(["--associate"])   # 最终交付状态：保持关联
-    p, st3 = run_cli(["--assoc-status"])
-    check(isinstance(st3, dict) and
-          all(st3[e]["progid"] == associations.PROGID_BY_EXT[e]
-              for e in associations.EXTENSIONS),
-          "交付状态：关联已启用（头文件红图标 / 源文件蓝图标）")
-
-
-# ---------------- 6. 启动器快速路径 / 启动耗时 / P0 回归 ----------------
 def _pe_subsystem(path: Path) -> int:
     """读 PE 可选头 Subsystem：2=GUI，3=CONSOLE。"""
     try:
@@ -1220,10 +1045,7 @@ def test_launcher_fastpath():
         check(not remaining, "请求已被现有实例消费（文件合并进同一窗口）%s" %
               (("残留:" + ",".join(x.name for x in remaining)) if remaining else ""))
     finally:
-        # 用 owner 记录的真实 pid 清理整棵进程树，避免 taskkill 只杀转发进程
-        if owner_pid and sys.platform == "win32":
-            subprocess.run(["taskkill", "/PID", str(owner_pid), "/T", "/F"],
-                           capture_output=True)
+        # Stop only the instance started by this test, never a PID read from disk.
         if proc is not None and proc.poll() is None:
             proc.terminate()
             try:
@@ -2290,13 +2112,15 @@ def test_encoding_convert():
         u8src.write_bytes(emoji_text.encode("utf-8"))
         win.open_file(u8src, ask=False)
         QMessageBox.question = lambda *a, **k: QMessageBox.StandardButton.No
+        QMessageBox.critical = lambda *a, **k: QMessageBox.StandardButton.Ok
         try:
             r_no2 = win.convert_current_encoding("gbk")
         finally:
+            QMessageBox.critical = crit_old
             QMessageBox.question = q_old
         check(r_no2 is False and win.doc().info.codec == "utf-8" and
               u8src.read_bytes() == emoji_text.encode("utf-8"),
-              "转 GBK 含字符集外字符：确认选「否」不转换")
+              "转 GBK 含字符集外字符：拒绝有损转换")
 
         # 自动转码设置：开启后保存 GBK 文件即转 UTF-8；关闭后保持 GBK
         auto_src = tmp / "auto.cpp"
@@ -2990,7 +2814,79 @@ def test_file_colors():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def test_storage_and_run():
+    from unittest.mock import patch
+    from PySide6.QtWidgets import QFileDialog, QInputDialog, QMessageBox
+    import file_storage
+
+    with tempfile.TemporaryDirectory() as directory, patch.object(QMessageBox, "critical"):
+        root = Path(directory)
+        a, b = root / "main.c", root / "other" / "main.c"
+        b.parent.mkdir()
+        for path, label in [(a, "FIRST"), (b, "SECOND")]:
+            path.write_text(f'#include <stdio.h>\nint main(){{puts("{label}");}}', encoding="ascii")
+        w = MainWindow(settings=mw.fresh_settings(), persist_window=False)
+        w.service.toolchain = TOOLCHAIN
+        w.service.build_dir = root
+        w.settings["run_mode"] = "panel"
+
+        def wait():
+            for _ in range(1500):
+                QTest.qWait(10)
+                if not w.service.busy:
+                    return
+            w.service.stop()
+            raise TimeoutError("编译或运行超时")
+
+        try:
+            w.open_file(a, ask=False)
+            w.compile_current(and_run=True)
+            w.open_file(b, ask=False)
+            wait()
+            check("FIRST" in w.out_program.toPlainText(), "F11 切换标签后仍运行发起编译的文件")
+            check(not w.run_current(), "F10 不运行其他标签的程序")
+            w.compile_current()
+            wait()
+            for path, label in [(b, "SECOND"), (a, "FIRST")]:
+                w.open_file(path, ask=False)
+                started = w.run_current()
+                wait()
+                check(started and label in w.out_program.toPlainText(), "同名文件独立运行 " + label)
+            w.editor().setPlainText("invalid syntax!")
+            w.compile_current()
+            wait()
+            check(not w.run_current(), "编译失败后不复用旧程序")
+            w.editor().setPlainText("// 🙂")
+            g = root / "gbk.c"
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(g), "")), \
+                    patch.object(QInputDialog, "getItem", return_value=("GBK/CP936", True)):
+                check(not w.save_as() and not g.exists() and w.doc().path == a and w.doc().dirty,
+                      "GBK 另存为拒绝丢字，保留原标签和修改")
+            original = a.read_bytes()
+            import stat
+            a.chmod(stat.S_IREAD)
+            try:
+                failed = not w.save_current()
+            finally:
+                a.chmod(stat.S_IREAD | stat.S_IWRITE)
+            check(failed and a.read_bytes() == original, "打开失败不会删除源文件")
+            with patch.object(mw, "save_bytes", file_storage._python_save_bytes), \
+                    patch.object(file_storage.os, "fsync", side_effect=[OSError(), None]):
+                check(not w.save_current() and a.read_bytes() == original and w.doc().dirty,
+                      "写入失败恢复原字节并保留修改")
+            a.write_bytes(b"outside")
+            check(not w.ensure_saved() and a.read_bytes() == b"outside" and w.doc().dirty,
+                  "编译自动保存不覆盖外部修改")
+            a.unlink()
+            check(not w.save_current() and not a.exists(), "外部删除后不静默重建")
+        finally:
+            w.doc().dirty = False
+            w.close()
+            APP.processEvents()
+
+
 def main():
+    test_storage_and_run()
     test_encoding(); test_compiler(); test_exercises(); test_debug(); test_ctrl_wheel()
     test_editor_features(); test_gutter_drag(); test_window_state(); test_save_and_reveal()
     test_autosave_and_problem_jump()
@@ -3001,7 +2897,11 @@ def main():
     test_file_colors()
     test_style(); test_packaged(); test_std_and_cleanup()
     test_single_instance_and_tabs()
-    test_associations(); test_launcher_fastpath(); test_startup_and_p0()
+    # Keep the user's installed application and default associations untouched.
+    test_associations()
+    if not mw.INSTANCE_OWNER.exists():
+        test_launcher_fastpath()
+    test_startup_and_p0()
     ok = sum(1 for c, _ in RESULTS if c)
     print("\n合计: %d/%d 通过" % (ok, len(RESULTS)))
     print("失败项:", [l for c, l in RESULTS if not c] or "无")
@@ -3009,4 +2909,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from check import run
+    sys.exit(run())

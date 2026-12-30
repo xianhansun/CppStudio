@@ -33,11 +33,12 @@ DIST_DIR = ROOT / "dist"
 DIST_APP = DIST_DIR / "CppStudio"
 APP_EXE = DIST_APP / "CppStudio.exe"
 BUILD_DIR = ROOT / "build"
-SHARE_ZIP = ROOT / "CppStudio_分享版.zip"
+SHARE_ZIP = ROOT / "releases" / "CppStudio_分享版.zip"
 SHARE_TOP = "CppStudio"
 # 资源管理器文件图标（header.ico / source.ico）随分享包放在安装根目录
 EXPLORER_ICONS = tuple(dict.fromkeys(file_colors.EXPLORER_ICON_FILES.values()))
-SHARE_FILES = ("CppStudio.exe", "启动.bat", "卸载.bat", "README.md", "app.ico") + EXPLORER_ICONS
+SHARE_FILES = ("CppStudio.exe", "启动.bat", "一键关联C文件.bat", "设置默认应用.bat", "卸载.bat",
+               "README.md", "app.ico") + EXPLORER_ICONS
 SHARE_DIRS = ("dist/CppStudio", "toolchain/MinGW64", "themes", "plugins", "output")
 
 # 分享包内 settings.json：脱敏（不含本机用户名/路径），默认临时控制台 + 5.11 白底配色
@@ -114,6 +115,11 @@ def build_launcher() -> None:
 def build_app() -> None:
     py = ROOT / ".venv" / "Scripts" / "python.exe"
     python = str(py if py.is_file() else Path(sys.executable))
+    cargo = shutil.which("cargo") or str(Path("E:/Rust/cargo/bin/cargo.exe"))
+    run([cargo, "build", "--locked", "--release", "--manifest-path", "native/Cargo.toml"],
+        extra_env={"PYO3_PYTHON": python})
+    shutil.copy2(ROOT / "native/target/release/cppstudio_native.dll", SRC / "cppstudio_native.pyd")
+    shutil.copy2(ROOT / "native/target/release/cppstudio-runner.exe", SRC / "cppstudio-runner.exe")
     if DIST_APP.exists():
         print("清理旧打包目录:", DIST_APP)
         try:
@@ -145,6 +151,7 @@ def _skip_share_entry(rel: str) -> bool:
 def make_share_zip() -> None:
     if not LAUNCHER.is_file() or not APP_EXE.is_file():
         raise SystemExit("缺少启动器或打包版，无法生成分享包")
+    SHARE_ZIP.parent.mkdir(exist_ok=True)
     tmp_zip = SHARE_ZIP.with_name(SHARE_ZIP.name + ".tmp")
     if tmp_zip.exists():
         tmp_zip.unlink()
@@ -203,6 +210,11 @@ def verify_zip() -> None:
         raise SystemExit("分享包 settings.json 与脱敏默认值不一致: %s" % diff)
     must = {"%s/CppStudio.exe" % SHARE_TOP, settings_name,
             "%s/dist/CppStudio/CppStudio.exe" % SHARE_TOP,
+            "%s/一键关联C文件.bat" % SHARE_TOP,
+            "%s/设置默认应用.bat" % SHARE_TOP,
+            "%s/dist/CppStudio/_internal/cppstudio_native.pyd" % SHARE_TOP,
+            "%s/dist/CppStudio/_internal/cppstudio-runner.exe" % SHARE_TOP,
+            "%s/卸载.bat" % SHARE_TOP,
             *("%s/%s" % (SHARE_TOP, n) for n in EXPLORER_ICONS),
             "%s/plugins/sample_header/plugin.json" % SHARE_TOP,
             "%s/plugins/sample_header/plugin.py" % SHARE_TOP}

@@ -9,6 +9,13 @@
 """
 from __future__ import annotations
 
+try:
+    import cppstudio_native as _native
+except ModuleNotFoundError as exc:
+    if exc.name != "cppstudio_native":
+        raise
+    _native = None
+
 import codecs
 import hashlib
 from dataclasses import dataclass, replace
@@ -235,6 +242,8 @@ def analyze_segments(payload: bytes) -> list[tuple[str, str]]:
     因此「UTF-8 与 GBK 紧邻、中间没有 ASCII 分隔」以及「GBK 尾字节落在 0x40-0x7E」
     的情况都能正确识别。unknown 段即无法用任一编码解码的字节（每字节一个 U+FFFD）。
     """
+    if _native is not None:
+        return _native.analyze_segments(payload)
     segs: list[tuple[str, str]] = []
 
     def add(codec: str, text: str):
@@ -274,46 +283,44 @@ def decode_hybrid(payload: bytes) -> tuple[str, int]:
     return text, unknown
 
 
-def detect(data: bytes) -> EncodingInfo:
-    bom, bom_name, codec = b"", "无", ""
-    payload = data
-    for raw, name, c in BOM_TABLE:
-        if payload.startswith(raw):
-            bom, bom_name, codec, payload = raw, name, c, payload[len(raw):]
-            break
+def _inspect(data: bytes):
+    if _native is not None:
+        return _native.inspect_bytes(data)
+    skip = next((len(raw) for raw, _, _ in BOM_TABLE if data.startswith(raw)), 0)
+    payload = data[skip:]
     ending, final = _line_stats(payload)
+    if skip == 2:
+        kind = "utf16"
+    elif payload.isascii():
+        kind = "ascii"
+    else:
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            kind = "invalid"
+        else:
+            kind = "utf8" if skip or _plausible_text(text) >= 0.5 else "ambiguous"
+    return skip, ending, final, kind
 
+
+def detect(data: bytes) -> EncodingInfo:
+    skip, ending, final, kind = _inspect(data)
+    bom, payload = data[:skip], data[skip:]
+    bom_name, codec = next(((name, c) for raw, name, c in BOM_TABLE if bom == raw),
+                           ("无", ""))
     if bom and bom != BOM_UTF8:
         return EncodingInfo(bom_name.replace(" BOM", ""), codec, bom, bom_name,
                             ending, final, "High", "UTF-16 需显式转换为 UTF-8/GBK")
-    if bom == BOM_UTF8:
-        try:
-            payload.decode("utf-8")
-            return EncodingInfo("UTF-8", "utf-8", bom, bom_name, ending, final,
-                                "High", "")
-        except UnicodeDecodeError:
-            return EncodingInfo("UTF-8", "utf-8", bom, bom_name, ending, final,
-                                "Low", "BOM 声明 UTF-8 但正文含非法字节, 需用户确认",
-                                mixed=True)
-
-    # 判定优先级：严格 UTF-8 > GBK 存量优先 > ACP 兜底。
-    # 整篇能严格按 UTF-8 解码且内容像正常中文/符号时直接信任（GBK 中文几乎不可能
-    # 整体通过严格 UTF-8 校验）；若解码出的全是拉丁/希腊等非可信字符，则可能是
-    # 「双字节恰好构成合法 UTF-8 的 GBK 文件」（如 GBK 的「一」d2bb 恰为 UTF-8 的 һ），
-    # 需要再做逐段分析并按「存量优先」要求用户确认。
-    try:
-        text8 = payload.decode("utf-8")
-        utf8_ok = True
-    except UnicodeDecodeError:
-        text8 = None
-        utf8_ok = False
-    if utf8_ok:
-        if all(b < 0x80 for b in payload):
-            return EncodingInfo("ASCII/UTF-8(编码无关)", "utf-8", bom, bom_name,
-                                ending, final, "High", "")
-        if _plausible_text(text8) >= 0.5:
-            return EncodingInfo("UTF-8", "utf-8", bom, bom_name, ending, final,
-                                "High", "")
+    if bom == BOM_UTF8 and kind == "invalid":
+        return EncodingInfo("UTF-8", "utf-8", bom, bom_name, ending, final,
+                            "Low", "BOM 声明 UTF-8 但正文含非法字节, 需用户确认",
+                            mixed=True)
+    if kind == "ascii" and not bom:
+        return EncodingInfo("ASCII/UTF-8(编码无关)", "utf-8", bom, bom_name,
+                            ending, final, "High", "")
+    if kind in ("ascii", "utf8"):
+        return EncodingInfo("UTF-8", "utf-8", bom, bom_name, ending, final, "High", "")
+    if kind == "ambiguous":
         segs = analyze_segments(payload)
         if any(c == "gbk" for c, _t in segs) and not any(c == "utf-8" for c, _t in segs):
             return EncodingInfo("GBK/CP936(ANSI)", "gbk", bom, bom_name, ending, final,
@@ -362,7 +369,9 @@ def decode_document(data: bytes, info: EncodingInfo | None = None) -> tuple[str,
         text = normalize_lines(text)
         info.replace_count = text.count("\ufffd")
         return text, info
-    text = payload.decode(info.codec, errors="replace")
+    text = _native.decode_body(payload, info.codec) if _native is not None else None
+    if text is None:  # UTF-16 或手工指定的错误编码，沿用原有替换符行为
+        text = payload.decode(info.codec, errors="replace")
     info.replace_count = text.count("\ufffd")
     return normalize_lines(text), info
 
@@ -392,7 +401,10 @@ def encode_as(text: str, info: EncodingInfo) -> bytes:
         body += eol
     elif not info.final_newline and has_final:
         body = body[:-len(eol)]
-    return info.bom + body.encode(info.codec, errors="replace")
+    encoded = _native.encode_body(body, info.codec) if _native is not None else None
+    if encoded is None:  # 保留 UnicodeEncodeError 的具体字符和位置
+        encoded = body.encode(info.codec, errors="strict")
+    return info.bom + encoded
 
 
 def encode_document(text: str, info: EncodingInfo, original_bytes: bytes,
@@ -526,6 +538,8 @@ def gbk_outside_report(text: str) -> int:
     保留方案 §2.3 / R14 的说明：路线 A 的 ANSI 内核无法覆盖这些字符。
     本 IDE 为 Unicode 内核，显示与 UTF-8 保存不受限；仅在「导出为 GBK」时需要显式标注。
     """
+    if _native is not None:
+        return _native.gbk_outside_report(text)
     n = 0
     for ch in text:
         try:

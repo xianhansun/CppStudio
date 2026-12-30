@@ -1,2 +1,2 @@
 @echo off
-start "" "%~dp0CppStudio.exe" %*
+"%~dp0CppStudio-2.0\%~nx0" %*

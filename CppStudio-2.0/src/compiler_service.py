@@ -8,6 +8,7 @@ G10/G12/G13/G14/G15、R6/R7/R8、C4「不替换工具链」。
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -18,6 +19,30 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal, QCoreApplication
 
 import applog
+try:
+    import cppstudio_native as native
+except ModuleNotFoundError as exc:
+    if exc.name != "cppstudio_native":
+        raise
+    native = None
+
+
+def _launch_plan(program, args, console_log=None):
+    """Keep the returned job alive until the runner exits or the user stops it."""
+    if native is None:
+        return None, program, args
+    runner = Path(native.__file__).with_name("cppstudio-runner.exe")
+    if not runner.is_file():
+        raise FileNotFoundError(f"缺少进程启动器，请完整解压或重新构建：{runner}")
+    name = "Local\\CppStudio-" + uuid.uuid4().hex
+    job = native.ProcessJob(name)
+    mode = "panel" if console_log is None else "console"
+    values = [name, mode, str(Path(program).resolve()), *args]
+    if console_log is not None:
+        values.append(str(console_log.resolve()))
+    return job, str(runner), values
+
+
 from encoding_service import (CODEC_TO_CHARSET_ARG, EncodingInfo, StreamDecoder,
                               decode_output)
 
@@ -82,6 +107,8 @@ def build_args(compiler: str, source: Path, exe: Path, info: EncodingInfo,
     -std 仅对 C++ 源文件生效（C 文件用 gcc 默认 gnu11 兼容行为，不额外注入）。
     """
     charset = CODEC_TO_CHARSET_ARG.get(info.codec, "UTF-8")
+    if native is not None:
+        return native.compiler_args(source, exe, charset, std or "", compile_only)
     args = ["-finput-charset=" + charset, "-g"]
     is_cpp = Path(source).suffix.lower() != ".c"
     if is_cpp and std:
@@ -111,6 +138,8 @@ class CompilerService(QObject):
             # 只读目录/路径被文件占用：不在构造阶段崩溃，编译/运行时再给出明确提示
             self._build_error = str(ex)
             log.warning("无法创建输出目录 %s: %s", self.build_dir, ex)
+        self._job = self._console_job = None
+        self._stopping = False
         self._proc: QProcess | None = None
         self._console_proc: subprocess.Popen | None = None
         self._console_timer = QTimer(self)
@@ -148,6 +177,12 @@ class CompilerService(QObject):
         if self._proc is not None:
             self.output.emit(kind, "已有进程在运行，请先停止。\n")
             return False
+        try:
+            self._job, runner, launch_args = _launch_plan(program, args)
+        except OSError as ex:
+            self.output.emit(kind, f"无法创建进程任务：{ex}\n")
+            return False
+        self._stopping = False
         p = QProcess(self)
         p.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         p.setWorkingDirectory(str(workdir))
@@ -181,6 +216,9 @@ class CompilerService(QObject):
         self._err_text = err_text
 
         def on_finished(code, _status):
+            self._job = None
+            if self._stopping or _status == QProcess.ExitStatus.CrashExit:
+                code = -1
             # 进程结束时把两条流排空并冲刷增量解码器，避免丢失末尾无换行的输出
             tail_out = pump("out", final=True)
             if tail_out:
@@ -202,10 +240,11 @@ class CompilerService(QObject):
 
         p.finished.connect(on_finished)
         self._proc = p
-        p.start(program, args)
+        p.start(runner, launch_args)
         if not p.waitForStarted(10000):
             self.output.emit(kind, "无法启动: %s\n" % program)
             log.warning("无法启动进程: %s (%s)", program, p.errorString())
+            self._job = None
             self._proc = None
             p.setParent(None)
             p.deleteLater()
@@ -223,7 +262,13 @@ class CompilerService(QObject):
         p = self._console_proc
         return p is not None and p.poll() is None
 
+    def executable_for(self, source: Path) -> Path:
+        key = os.path.normcase(str(source.resolve())).encode("utf-8")
+        return self.build_dir / (source.stem + "-" + hashlib.sha256(key).hexdigest()[:16] + ".exe")
+
     def compile(self, source: Path, info: EncodingInfo):
+        if self.busy:
+            return False
         source = Path(source)
         compiler = str(self.toolchain / ("gcc.exe" if source.suffix.lower() == ".c" else "g++.exe"))
         if not Path(compiler).is_file():
@@ -231,7 +276,7 @@ class CompilerService(QObject):
             return False
         if not self._build_ready("compile"):
             return False
-        exe = self.build_dir / (source.stem + ".exe")
+        exe = self.executable_for(source)
         self.last_exe = exe
         args = build_args(compiler, source, exe, info, std=self.cxx_standard)
         self.output.emit("compile", "命令: %s %s\n\n" % (Path(compiler).name, " ".join(args)))
@@ -266,7 +311,7 @@ class CompilerService(QObject):
         """返回真正会执行的编译命令（供配置预览 / CLI 状态 / 自检核对）。"""
         source = Path(source)
         compiler = str(self.toolchain / ("gcc.exe" if source.suffix.lower() == ".c" else "g++.exe"))
-        exe = self.build_dir / (source.stem + ".exe")
+        exe = self.executable_for(source)
         args = build_args(compiler, source, exe, info, std=std or self.cxx_standard)
         return "%s %s" % (Path(compiler).name, " ".join(args))
 
@@ -278,11 +323,13 @@ class CompilerService(QObject):
     def run_console(self, exe: Path | None = None, workdir: Path | None = None) -> bool:
         """独立控制台窗口：输出镜像到「程序输出」面板，结束后暂停等待按键。
 
-        使用 cmd /D /C 的内建 pause 保留窗口，不依赖 ConsolePauser.exe，
+        Rust 启动器直接传递标准流句柄，程序退出后等待一次按键，
         不生成 .bat/.cmd 脚本；仅用一个临时 .log 收集原始字节，供面板按
         UTF8ThenACP 解码显示，窗口关闭/停止时自动清理。
         """
-        if self._console_proc is not None and self._console_proc.poll() is None:
+        if self._console_proc is not None and self._console_proc.poll() is not None:
+            self._poll_console()
+        if self._console_proc is not None:
             self.output.emit("program", "已有程序在控制台运行，请先停止。\n")
             return False
         exe = Path(exe or self.last_exe or "")
@@ -296,16 +343,17 @@ class CompilerService(QObject):
         self._temp_files.append(log)
         self._console_log = log
         self._console_log_pos = 0
-        # 路径通过环境变量传给 cmd，避免路径含 % 时被 cmd 当变量展开、或含 & 等
-        # 元字符破坏命令；双引号仍负责含空格/括号的路径。
-        env = dict(os.environ)
-        env["CPPSTUDIO_EXE"] = str(exe)
-        env["CPPSTUDIO_LOG"] = str(log)
-        inner = ('"%CPPSTUDIO_EXE%" > "%CPPSTUDIO_LOG%" 2>&1 & '
-                 'type "%CPPSTUDIO_LOG%" & echo. & '
-                 'echo [Program finished. Press any key to close...] & pause')
-        cmdline = 'cmd.exe /D /C "%s"' % inner
         try:
+            env = None
+            if native is not None:
+                self._console_job, runner, args = _launch_plan(exe, [], log)
+                cmdline = [runner, *args]
+            else:
+                # 未构建 Rust 的源码环境保留旧版运行方式。
+                env = dict(os.environ, CPPSTUDIO_EXE=str(exe), CPPSTUDIO_LOG=str(log))
+                cmdline = ('cmd.exe /D /V:OFF /S /C ""%CPPSTUDIO_EXE%" > "%CPPSTUDIO_LOG%" 2>&1 & '
+                           'type "%CPPSTUDIO_LOG%" & echo. & '
+                           'echo [Program finished. Press any key to close...] & pause"')
             self._console_proc = subprocess.Popen(
                 cmdline, cwd=str(workdir), env=env,
                 creationflags=CREATE_NEW_CONSOLE, close_fds=True)
@@ -313,6 +361,7 @@ class CompilerService(QObject):
             self.output.emit("program", "运行: %s（独立控制台窗口，输出同步显示）\n" % exe.name)
             return True
         except OSError as e:
+            self._console_job = None
             self._console_proc = None
             self._console_log = None
             self._remove_temp_files()
@@ -344,7 +393,7 @@ class CompilerService(QObject):
             self.output.emit("program", text)
 
     def _poll_console(self):
-        """轮询临时控制台：镜像输出；cmd 结束（用户按键）后回收句柄并清理。"""
+        """轮询临时控制台：镜像输出；启动器结束（用户按键）后回收句柄并清理。"""
         self._flush_console_log()
         p = self._console_proc
         if p is None:
@@ -352,6 +401,9 @@ class CompilerService(QObject):
         if p.poll() is None:
             return
         code = p.returncode
+        self._console_job = None
+        if code == 32001:
+            self.output.emit("program", "控制台任务启动失败，请检查运行权限。\n")
         self._flush_console_log(final=True)
         self._console_proc = None
         self._console_timer.stop()
@@ -373,17 +425,26 @@ class CompilerService(QObject):
         p = self._console_proc
         if p is None:
             self._remove_temp_files(); self._console_log = None; return False
-        self._flush_console_log(final=True)
         if p.poll() is None:
             try:
-                subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
-                               capture_output=True, timeout=5)
+                if self._console_job is not None:
+                    self._console_job.stop()
+                    # Also cover cancellation before the runner joins its job.
+                    if p.poll() is None:
+                        p.kill()
+                else:
+                    subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"],
+                                   capture_output=True, timeout=5, check=True)
             except (OSError, subprocess.SubprocessError):
-                p.terminate()
+                if p.poll() is None:
+                    p.terminate()
+        self._console_job = None
         try:
             p.wait(timeout=3)
         except (OSError, subprocess.SubprocessError):
-            pass
+            self.output.emit("program", "控制台尚未退出，将继续等待。\n")
+            return False
+        self._flush_console_log(final=True)
         self._console_proc = None
         self._console_timer.stop()
         self._remove_temp_files()
@@ -392,7 +453,17 @@ class CompilerService(QObject):
 
     def stop(self):
         if self._proc is not None and self._proc.state() != QProcess.ProcessState.NotRunning:
-            self._proc.kill()
+            proc = self._proc
+            self._stopping = True
+            if self._job is not None:
+                try:
+                    self._job.stop()
+                except OSError as ex:
+                    log.warning("停止进程树失败: %s", ex)
+                self._job = None
+            proc.kill()
+            if proc.state() != QProcess.ProcessState.NotRunning:
+                proc.waitForFinished(1000)
             self.output.emit(self._kind, "\n[已停止]\n")
         if self.cleanup_console():
             self.output.emit("program", "[命令行窗口已关闭并清理]\n")
@@ -431,12 +502,16 @@ def compile_sync(toolchain: Path, build_dir: Path, source: Path,
 
     p.readyReadStandardOutput.connect(on_ready)
     p.finished.connect(finish)
-    p.start(compiler, args)
+    job, runner, launch_args = _launch_plan(compiler, args)
+    p.start(runner, launch_args)
     if not p.waitForStarted(10000):
         return {"code": -1, "output": "无法启动编译器", "diagnostics": [], "exe": None, "args": args}
     app.exec()
     if p.state() != QProcess.ProcessState.NotRunning:
+        job = None
         p.kill()
+        p.waitForFinished(1000)
+        done["code"] = -1
     text = "".join(chunks)
     return {"code": done["code"] if done["code"] is not None else -1,
             "output": text, "diagnostics": parse_diagnostics(text),
@@ -470,11 +545,15 @@ def run_sync(exe: Path, workdir: Path | None = None, timeout_ms: int = 30000) ->
 
     p.readyReadStandardOutput.connect(on_ready)
     p.finished.connect(finish)
-    p.start(str(exe), [])
+    job, runner, launch_args = _launch_plan(str(exe), [])
+    p.start(runner, launch_args)
     if not p.waitForStarted(10000):
         return {"code": -1, "output": "无法启动程序"}
     app.exec()
     if p.state() != QProcess.ProcessState.NotRunning:
+        job = None
         p.kill()
+        p.waitForFinished(1000)
+        done["code"] = -1
     return {"code": done["code"] if done["code"] is not None else -1,
             "output": "".join(chunks)}

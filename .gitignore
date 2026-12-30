@@ -14,6 +14,8 @@ settings.json
 settings.json.tmp
 associations_backup.json
 associations_backup_hidden.json
+关联C文件.reg
+关联报告.json
 __pycache__/
 *.pyc
 *.spec.bak
@@ -30,3 +32,6 @@ uninstall_report.json
 Thumbs.db
 Desktop.ini
 .DS_Store
+
+# Local legacy workspace
+/archive/legacy/

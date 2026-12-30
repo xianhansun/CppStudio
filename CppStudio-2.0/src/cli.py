@@ -44,7 +44,24 @@ def emit_result(argv, obj, code: int = 0) -> int:
         except OSError as ex:
             print("无法写入结果文件: %s" % ex, file=sys.stderr)
             return 3
-    return code
+    return 1 if isinstance(obj, dict) and obj.get("ok") is False else code
+
+
+def _opt_value(argv: list[str], name: str, default: str | None = None) -> str | None:
+    """取 --name 的值（run_cli 会在末尾追加 --out <path>）。"""
+    if name in argv:
+        i = argv.index(name)
+        if i + 1 < len(argv) and not argv[i + 1].startswith("--"):
+            return argv[i + 1]
+    return default
+
+
+def _exts_option(argv: list[str], default) -> tuple[str, ...]:
+    raw = _opt_value(argv, "--exts")
+    if not raw:
+        return tuple(default)
+    exts = tuple(e.strip().lower() for e in raw.split(",") if e.strip())
+    return exts or tuple(default)
 
 
 def cli_files(args: list[str]) -> list[str]:
@@ -377,16 +394,26 @@ def _cmd_smoke(argv, mw, app):
 def run_cli_command(argv: list[str], app) -> int | None:
     """识别并执行 CLI 子命令；不是 CLI 子命令时返回 None 交给 GUI 主流程。"""
     cmd = argv[0] if argv else ""
-    known = ("--associate", "--restore", "--uninstall", "--assoc-status", "--version",
-             "--instance-status", "--std-status", "--style-status", "--style-export",
-             "--selftest-style", "--selftest-features", "--selftest-singlewindow",
-             "--selftest-gui", "--smoke")
+    known = ("--associate", "--restore", "--uninstall", "--assoc-status", "--export-reg",
+             "--version", "--instance-status", "--std-status", "--style-status",
+             "--style-export", "--selftest-style", "--selftest-features",
+             "--selftest-singlewindow", "--selftest-gui", "--smoke")
     if cmd not in known:
         return None
     import main_window as mw            # 延迟导入：避免与 main_window 形成循环依赖
 
     if cmd == "--associate":
-        return emit_result(argv, associations.associate(mw.assoc_exe()))
+        report = associations.associate(
+            mw.assoc_exe(), exts=_exts_option(argv, associations.EXTENSIONS))
+        return emit_result(argv, report)
+    if cmd == "--export-reg":
+        out = _opt_value(argv, "--out")
+        reg = _opt_value(argv, "--reg-out") or associations.project_root() / associations.REG_FILE_NAME
+        if out and Path(out).resolve() == Path(reg).resolve():
+            return 2
+        return emit_result(argv, associations.export_reg(
+            _opt_value(argv, "--reg-out"), associations.launcher_exe(),
+            _exts_option(argv, associations.REG_DEFAULT_EXTS)))
     if cmd == "--restore":
         return emit_result(argv, associations.restore())
     if cmd == "--uninstall":
@@ -394,14 +421,23 @@ def run_cli_command(argv: list[str], app) -> int | None:
         rep.update({
             "uninstall": True, "registry_only": True,
             "manual_delete": str(mw.PROJECT_ROOT),
-            "note": "绿色版未写入任何安装/卸载注册表项；HKCU 关联已清理，"
-                    "关闭本窗口后手动删除整个文件夹即可完成卸载（先备份 output 内需保留的文件）。",
+            "note": ("已清理 CppStudio 注册项，可手动删除程序目录。"
+                     if rep.get("ok") else "清理未完成，请查看错误和剩余项。"),
         })
+        if "--out" not in argv:
+            from PySide6.QtWidgets import QMessageBox
+            show = QMessageBox.information if rep["ok"] else QMessageBox.warning
+            show(None, "CppStudio", rep.get("error", rep["note"]))
         return emit_result(argv, rep)
     if cmd == "--assoc-status":
-        return emit_result(argv, associations.status())
+        result = associations.status()
+        if associations._TEST_ID is not None:
+            associations._hive()
+            result["test_id"] = associations._TEST_ID
+        return emit_result(argv, result)
     if cmd == "--version":
-        return emit_result(argv, "CppStudio 2.2 (frozen=%s)" % mw.FROZEN)
+        return emit_result(argv, "CppStudio 2.0 (frozen=%s, storage=%s)" %
+                           (mw.FROZEN, mw.save_bytes.__module__))
     if cmd == "--instance-status":
         return _cmd_instance_status(argv, mw)
     if cmd == "--std-status":

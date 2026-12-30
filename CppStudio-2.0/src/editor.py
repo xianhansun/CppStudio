@@ -14,6 +14,7 @@ from PySide6.QtGui import (QColor, QContextMenuEvent, QFont, QMouseEvent, QPaint
                            QSyntaxHighlighter, QTextCharFormat, QTextCursor)
 from PySide6.QtWidgets import QApplication, QPlainTextEdit, QTextEdit, QWidget
 
+from encoding_service import _native
 import scrollbars
 from theme import DEVCPP_DEFAULT, scheme
 
@@ -539,13 +540,91 @@ class CodeEditor(QPlainTextEdit):
         sel.format.setBackground(self.match_color)
         return sel
 
+    def _search_index(self, needle, case, whole):
+        # Qt remains authoritative for Unicode case folding and word boundaries.
+        if _native is None or not needle or (not case and not needle.isascii()):
+            return None
+        doc = self.document()
+        key = (doc.revision(), needle, case, whole)
+        if getattr(self, "_search_key", None) != key:
+            text = doc.toRawText()
+            if not case and not text.isascii() and any(c in text for c in "Kſİı"):
+                return None
+            self._search_hits = _native.SearchIndex(text, needle, case, whole)
+            self._search_key = key
+        return self._search_hits
+
+    def find_wrapped(self, needle, case=False, whole=False):
+        doc = self.document()
+        index = self._search_index(needle, case, whole)
+        if index is not None:
+            hit = index.next_hit(self.textCursor().selectionEnd())
+            if hit is None:
+                return False
+            c = QTextCursor(doc)
+            c.setPosition(hit[0])
+            c.setPosition(hit[1], QTextCursor.MoveMode.KeepAnchor)
+        else:
+            flags = self._find_flags(case, whole)
+            c = doc.find(needle, self.textCursor(), flags)
+            if c.isNull():
+                c = doc.find(needle, 0, flags)
+            if c.isNull():
+                return False
+        self.setTextCursor(c)
+        return True
+
+    @staticmethod
+    def _find_flags(case, whole):
+        from PySide6.QtGui import QTextDocument
+        flags = QTextDocument.FindFlag(0)
+        if case:
+            flags |= QTextDocument.FindFlag.FindCaseSensitively
+        if whole:
+            flags |= QTextDocument.FindFlag.FindWholeWords
+        return flags
+
+    def replace_everywhere(self, needle, repl, case=False, whole=False):
+        if not needle:
+            return 0
+        doc = self.document()
+        c = QTextCursor(doc)
+        text = doc.toRawText()
+        if _native is not None and (case or (needle.isascii() and not any(
+                ch in text for ch in "Kſİı"))):
+            result, count = _native.replace_all(text, needle, repl, case, whole)
+            if count and result != text:
+                c.select(QTextCursor.SelectionType.Document)
+                c.insertText(result)
+            return count
+        count = 0
+        flags = self._find_flags(case, whole)
+        c.beginEditBlock()
+        try:
+            while True:
+                match = doc.find(needle, c, flags)
+                if match.isNull():
+                    break
+                match.insertText(repl)
+                c.setPosition(match.position())
+                count += 1
+        finally:
+            c.endEditBlock()
+        return count
+
     def _bracket_map(self):
         """扫描全文，返回 {括号位置: 匹配位置}；跳过字符串/字符/注释中的括号。
 
         文本未变化时复用缓存，避免光标移动时反复全量扫描。
         """
-        text = self.document().toPlainText()
-        if getattr(self, "_bm_text", None) == text:
+        doc = self.document()
+        revision = doc.revision()
+        if getattr(self, "_bm_revision", None) == revision:
+            return self._bm_map
+        text = doc.toPlainText()
+        if _native is not None:
+            self._bm_map = _native.Brackets(text)
+            self._bm_revision = revision
             return self._bm_map
         opens = {o: c for o, c in BRACKET_PAIRS.items()}
         closes = {c: o for o, c in BRACKET_PAIRS.items()}
@@ -590,7 +669,7 @@ class CodeEditor(QPlainTextEdit):
                         result[p] = i; result[i] = p
                         break
             i += 1
-        self._bm_text, self._bm_map = text, result
+        self._bm_revision, self._bm_map = revision, result
         return result
 
     def _bracket_selections(self):
@@ -598,6 +677,10 @@ class CodeEditor(QPlainTextEdit):
             return []
         cur = self.textCursor()
         pos = cur.position()
+        doc = self.document()
+        if not any(0 <= i < doc.characterCount() - 1 and
+                   doc.characterAt(i) in "()[]{}<>“”‘’" for i in (pos, pos - 1)):
+            return []
         m = self._bracket_map()
         # 光标位于括号上（右侧）、紧邻括号（左侧），或单选一个括号
         for p in (pos, pos - 1):
@@ -772,13 +855,14 @@ class CodeEditor(QPlainTextEdit):
 
         不依赖记住的绝对位置：中间输入内容后位置会漂移，所以按当前内容判定。
         """
-        text = self.document().toPlainText()
-        if pos >= len(text) or text[pos] != ch:
+        doc = self.document()
+        if pos >= doc.characterCount()-1 or doc.characterAt(pos) != ch:
             return False
         if ch in ('"', "'"):
-            # 自配对引号：本行内该引号出现奇数次说明光标仍在未闭合字面量内
-            line_start = text.rfind("\n", 0, pos) + 1
-            return text[line_start:pos].count(ch) % 2 == 1
+            c = QTextCursor(doc)
+            c.setPosition(pos)
+            c.movePosition(QTextCursor.MoveOperation.StartOfBlock, QTextCursor.MoveMode.KeepAnchor)
+            return c.selectedText().count(ch) % 2 == 1
         return pos in self._bracket_map()      # 括号/中文引号有配对开符号
 
     def _try_skip_close(self, ch: str) -> bool:
@@ -799,10 +883,10 @@ class CodeEditor(QPlainTextEdit):
         if cur.hasSelection() or getattr(self, "_auto_close", None) is None:
             return False
         pos = cur.position()
-        text = self.document().toPlainText()
-        if pos < 1 or pos >= len(text):
+        doc = self.document()
+        if pos < 1 or pos >= doc.characterCount()-1:
             return False
-        left, right = text[pos - 1], text[pos]
+        left, right = doc.characterAt(pos - 1), doc.characterAt(pos)
         if left not in PAIR_OPEN or PAIR_OPEN[left] != right:
             return False
         edit = QTextCursor(cur)
@@ -818,7 +902,9 @@ class CodeEditor(QPlainTextEdit):
         cur = self.textCursor()
         block = cur.block()
         line = block.text()
-        col = cur.columnNumber()
+        prefix = QTextCursor(cur)
+        prefix.movePosition(QTextCursor.MoveOperation.StartOfBlock, QTextCursor.MoveMode.KeepAnchor)
+        col = len(prefix.selectedText())
         indent = self._leading_indent(line)
         before = line[:col].rstrip()
         # 只按括号层级增一级；不改动用户原有的空格/制表符习惯

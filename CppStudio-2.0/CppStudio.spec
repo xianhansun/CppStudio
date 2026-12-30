@@ -13,7 +13,7 @@ SRC = ROOT / "src"
 a = Analysis(
     [str(SRC / "main_window.py")],
     pathex=[str(SRC)],
-    binaries=[],
+    binaries=[(str(SRC / "cppstudio-runner.exe"), ".")],
     datas=[],
     hiddenimports=[],
     hookspath=[],

@@ -1,0 +1,16 @@
+# 行尾策略：文本文件统一以 LF 入库，检出时按规则转换；批处理保持 CRLF 以兼容 cmd.exe
+* text=auto eol=lf
+*.bat text eol=crlf
+
+# 字节保真样本：编码夹具（GBK / UTF-8 BOM / CRLF 混合样本）与 .syntax 样式文件
+# 禁止任何行尾、编码转换，否则会破坏自测的字节级比对
+tests/fixtures/** -text
+*.syntax -text
+
+# 二进制文件
+*.exe binary
+*.dll binary
+*.ico binary
+*.png binary
+*.jpg binary
+*.zip binary

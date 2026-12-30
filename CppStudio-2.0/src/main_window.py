@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import atexit
+from file_storage import read_bytes, save_bytes
 import hashlib
 import json
 import os
@@ -312,9 +313,11 @@ class MainWindow(QMainWindow):
         self.debug.line_changed.connect(self.on_debug_line)
         self.debug.variables.connect(self.on_variables)
         self.debug.state.connect(self.on_debug_state)
+        self._launch_generation = 0
         self._pending_run = False
         self._pending_debug = False
         self._compile_dir: Path | None = None   # 最近一次编译源文件所在目录（解析相对诊断路径）
+        self._built: dict[Path, Path] = {}
         self._compile_source: Path | None = None  # 最近一次编译的源文件（调试启动前校验标签仍在）
         self._build_ui()
         self._build_actions()
@@ -812,6 +815,7 @@ class MainWindow(QMainWindow):
     def _attach(self, e: CodeEditor, d: Document, text: str):
         e.doc = d
         e.setPlainText(text)
+        e.saved_length = 1 if d.untitled else e.document().characterCount()
         e.zoom_requested.connect(self.apply_zoom)
         e.breakpoint_toggled.connect(lambda line, ed=e: self.toggle_breakpoint(ed, line))
         e.textChanged.connect(lambda: self.on_text_changed(e))
@@ -956,7 +960,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("已定位到已打开的文件: %s（内容保持不变）" % path.name, 5000)
             return True
         try:
-            data = path.read_bytes()
+            data = read_bytes(path)
         except OSError as ex:
             log.warning("打开文件失败: %s (%s)", path, ex)
             if ask:
@@ -1020,34 +1024,19 @@ class MainWindow(QMainWindow):
 
     def on_text_changed(self, e: CodeEditor):
         d: Document = e.doc
-        d.dirty = normalize_lines(e.toPlainText()) != d.original_text
-        self._set_tab_title(e, d)
+        dirty = (e.document().characterCount() != e.saved_length or
+                 normalize_lines(e.toPlainText()) != d.original_text)
+        if d.dirty != dirty:
+            d.dirty = dirty
+            self._set_tab_title(e, d)
         self.refresh_status()
 
     def _write_doc_bytes(self, d: Document, out: bytes) -> bool:
-        """原地写入文档字节；失败时尽力恢复旧内容，返回是否成功。"""
-        old_data = None
-        try:
-            if d.path.is_file():
-                old_data = d.path.read_bytes()
-        except OSError:
-            old_data = None
         try:
             d.path.parent.mkdir(parents=True, exist_ok=True)
-            # 原地覆写而不是「写 .tmp 再 os.replace」：后者在 Windows 上等价于
-            # 删除旧文件后新建，资源管理器会把它当新文件，重置桌面图标位置。
-            with open(d.path, "wb") as fh:
-                fh.write(out)
+            save_bytes(d.path, d.original_bytes, out)
         except OSError as ex:
-            # 写到一半失败（磁盘满/权限变化）时尽力恢复旧内容，避免源文件被截断
-            try:
-                if old_data is not None:
-                    d.path.write_bytes(old_data)
-                elif d.path.is_file():
-                    d.path.unlink()
-            except OSError:
-                pass
-            QMessageBox.critical(self, "保存失败", "%s\n\n原文件内容未改动。" % ex)
+            QMessageBox.critical(self, "保存失败", f"{d.path}\n{ex}")
             return False
         return True
 
@@ -1077,10 +1066,15 @@ class MainWindow(QMainWindow):
                                          sha256(d.original_bytes)[:12], 6000)
             return True
         old_info = d.info
-        if auto_target is not None:
-            out = encode_as(text, target_info(auto_target, d.info))
-        else:
-            out = encode_document(text, d.info, d.original_bytes, d.original_text)
+        try:
+            if auto_target is not None:
+                out = encode_as(text, target_info(auto_target, d.info))
+            else:
+                out = encode_document(text, d.info, d.original_bytes, d.original_text)
+        except UnicodeEncodeError as ex:
+            QMessageBox.critical(self, "无法保存", f"{d.info.encoding} 无法表示字符 "
+                                 f"{ex.object[ex.start]!r}。请另存为 UTF-8。")
+            return False
         if not self._write_doc_bytes(d, out):
             return False
         if auto_target is not None:
@@ -1091,6 +1085,7 @@ class MainWindow(QMainWindow):
             # detect 仍会返回混合编码，元数据保持正确。
             d.info = detect(out)
         d.original_bytes, d.original_text, d.dirty = out, text, False
+        e.saved_length = e.document().characterCount()
         self._set_tab_title(e, d)
         if auto_target is not None and old_info.codec != d.info.codec:
             msg = "已保存并转为 UTF-8（无 BOM）: %s | sha256 %s" % (
@@ -1110,6 +1105,20 @@ class MainWindow(QMainWindow):
         p, _ = QFileDialog.getSaveFileName(self, "另存为", start,
                                            "C/C++ 源文件 (*.c *.cpp *.cc *.cxx *.h *.hpp);;所有文件 (*)")
         if not p: return False
+        new_path = Path(p)
+        if not d.untitled and new_path.absolute() == d.path.absolute():
+            snapshot = d.original_bytes
+        else:
+            if self.find_editor(new_path)[1] is not None:
+                QMessageBox.critical(self, "无法另存为", "目标文件已在另一个标签中打开。")
+                return False
+            try:
+                snapshot = read_bytes(new_path)
+            except FileNotFoundError:
+                snapshot = None
+            except OSError as ex:
+                QMessageBox.critical(self, "无法读取目标文件", str(ex))
+                return False
         choice, ok = QInputDialog.getItem(self, "选择保存编码", "编码:",
                                           ["UTF-8 无 BOM", "UTF-8 带 BOM", "GBK/CP936"], 0, False)
         if not ok: return False
@@ -1127,8 +1136,7 @@ class MainWindow(QMainWindow):
                            bom_name="无", confidence="High", note="",
                            mixed=False, replace_count=0)
         old_state = (d.path, d.info, d.original_bytes, d.original_text, d.dirty, d.untitled)
-        new_path = Path(p)
-        d.path, d.info, d.original_bytes, d.original_text = new_path, info, b"", None
+        d.path, d.info, d.original_bytes, d.original_text = new_path, info, snapshot, None
         d.dirty, d.untitled = True, False
         ok_saved = self.save_current(force=True)
         if not ok_saved:
@@ -1214,12 +1222,22 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "提示", "请先新建或打开源文件。"); return False
         if d.untitled:
             return self.save_as()
-        if d.dirty or not d.path.is_file():
+        if d.dirty:
             return self.save_current()
+        try:
+            if read_bytes(d.path) != d.original_bytes:
+                raise OSError("文件已被外部修改，请重新打开后编译。")
+        except OSError as ex:
+            QMessageBox.critical(self, "无法编译", f"{d.path}\n{ex}")
+            return False
         return True
 
     def compile_current(self, and_run=False, and_debug=False):
+        if self.service.busy:
+            self.statusBar().showMessage("已有进程在运行，请先停止。", 5000)
+            return
         if not self.ensure_saved(): return
+        self._launch_generation += 1
         self._pending_run, self._pending_debug = and_run, and_debug
         # 记住本次编译源文件所在目录/路径：相对诊断按目录解析，调试启动前校验标签仍在
         doc = self.doc()
@@ -1227,7 +1245,8 @@ class MainWindow(QMainWindow):
             self._pending_run = self._pending_debug = False
             return
         self._compile_dir = doc.path.parent
-        self._compile_source = doc.path
+        self._compile_source = doc.path.resolve()
+        self._built.pop(self._compile_source, None)
         self.show_output_dock()
         self.bottom_tabs.setCurrentWidget(self.out_compile)
         self.out_compile.clear(); self.problem_table.setRowCount(0)
@@ -1237,6 +1256,14 @@ class MainWindow(QMainWindow):
         self.update_action_states()
 
     def run_current(self, mode=None):
+        doc = self.doc()
+        exe = self._built.get(doc.path.resolve()) if doc and not doc.untitled else None
+        if not exe or not exe.is_file():
+            self.statusBar().showMessage("当前文件没有可用的编译结果，请先按 F9 编译或按 F11 编译运行。", 8000)
+            return False
+        return self._run_executable(exe, mode)
+
+    def _run_executable(self, exe: Path, mode=None):
         """按「运行方式」运行：console 弹独立命令行窗口；panel 走 Unicode 输出面板 + 输入栏。"""
         if not isinstance(mode, str):   # QAction.triggered 可能传入 checked=False
             mode = None
@@ -1245,18 +1272,20 @@ class MainWindow(QMainWindow):
         self.bottom_tabs.setCurrentWidget(self.program_view)
         self.out_program.clear()
         if mode == "console":
-            started = self.service.run_console()
+            started = self.service.run_console(exe)
         else:
-            started = self.service.run()
+            started = self.service.run(exe)
             if started:
                 self.append_output(self.out_program,
                                    "程序输出面板：程序需要键盘输入时，请在下方「输入(stdin)」栏输入并回车。\n")
         if not started:
             self.statusBar().showMessage("无法运行：可执行文件不存在或已有程序在运行，请先编译", 8000)
         self.update_action_states()
+        return started
 
     def run_in_console(self):
-        self.run_current("console")
+        if not self.run_current("console"):
+            return
         self.statusBar().showMessage("已在新命令行窗口运行；F10/F11 的默认方式可在「运行 → 运行方式」切换", 10000)
 
     def send_input(self):
@@ -1354,7 +1383,19 @@ class MainWindow(QMainWindow):
 
     def compile_and_run(self): self.compile_current(and_run=True)
 
+    def _cancel_launch(self):
+        self._launch_generation += 1
+        self._pending_run = self._pending_debug = False
+
+    def _after_compile(self, action):
+        generation = self._launch_generation
+        def start_if_current():
+            if generation == self._launch_generation:
+                action()
+        QTimer.singleShot(0, start_if_current)
+
     def stop_all(self):
+        self._cancel_launch()
         self.service.stop(); self.debug.stop()
         self.bottom_tabs.setCurrentWidget(self.program_view)
         self.append_output(self.out_program, "\n[已停止运行与调试]\n")
@@ -1438,6 +1479,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 "编译失败（退出码 %d）：请查看「编译输出 / 问题列表」，未生成可执行文件" % code, 15000)
             return
+        exe = self.service.last_exe
+        if self._compile_source and exe:
+            self._built[self._compile_source] = exe
         if code == 0 and self._pending_debug:
             self._pending_debug = False
             source = self._compile_source
@@ -1447,10 +1491,10 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("编译成功，但源文件标签已关闭，未启动调试", 8000)
             else:
                 bps = sorted(e.breakpoints)
-                QTimer.singleShot(0, lambda: self._start_debug_session(exe, source, bps))
+                self._after_compile(lambda: self._start_debug_session(exe, source, bps))
         elif code == 0 and self._pending_run:
             self._pending_run = False
-            QTimer.singleShot(0, self.run_current)
+            self._after_compile(lambda: self._run_executable(exe))
         elif code == 0:
             self.statusBar().showMessage("编译成功：%s" % self.service.last_exe, 8000)
 
@@ -1462,8 +1506,8 @@ class MainWindow(QMainWindow):
         self.a_run.setEnabled(not running)
         self.a_compile.setEnabled(not running)
         self.a_dbgstop.setEnabled(dbg)
-        self.a_step.setEnabled(dbg)
-        self.a_stepin.setEnabled(dbg)
+        self.a_step.setEnabled(dbg and self.debug.paused)
+        self.a_stepin.setEnabled(dbg and self.debug.paused)
         self.a_debug.setEnabled(True)   # 未启动时「开始」，已启动时「继续」
         # 仅当程序在输出面板中运行时，stdin 输入栏可用
         panel_input = running and self.service._kind == "program"
@@ -1486,7 +1530,7 @@ class MainWindow(QMainWindow):
     def toggle_breakpoint(self, e: CodeEditor, line: int):
         on = line not in e.breakpoints
         e.set_breakpoint(line, on)
-        if self.debug.active:
+        if self.debug.active and self.debug.source and e.doc.path.resolve() == self.debug.source.resolve():
             if on: self.debug.add_breakpoint(line)
             else: self.debug.remove_breakpoint(line)
         self.statusBar().showMessage("%s断点: %s 第 %d 行 (Ctrl+B)" %
@@ -1498,7 +1542,8 @@ class MainWindow(QMainWindow):
             if isinstance(e, CodeEditor):
                 for line in list(e.breakpoints):
                     e.set_breakpoint(line, False)
-                    if self.debug.active: self.debug.remove_breakpoint(line)
+                    if self.debug.active and self.debug.source and e.doc.path.resolve() == self.debug.source.resolve():
+                        self.debug.remove_breakpoint(line)
         self.statusBar().showMessage("已清除所有断点", 5000)
 
     def on_debug_line(self, file: str, line: int):
@@ -1524,6 +1569,13 @@ class MainWindow(QMainWindow):
             self.var_table.setItem(r, 1, QTableWidgetItem(value))
 
     def on_debug_state(self, state: str):
+        if state in ("running", "idle", "exited"):
+            for i in range(self.tabs.count()):
+                ed = self.tabs.widget(i)
+                if ed.debug_line:
+                    ed.set_debug_line(0)
+            if state != "running":
+                self.var_table.setRowCount(0)
         self.update_action_states()
         self.statusBar().showMessage("调试状态: %s" % state, 5000)
 
@@ -1534,12 +1586,7 @@ class MainWindow(QMainWindow):
         s, ok = QInputDialog.getText(self, "查找", "查找内容:")
         if not ok or not s:
             return
-        if e.find(s):
-            return
-        cur = e.textCursor()
-        cur.movePosition(QTextCursor.MoveOperation.Start)
-        e.setTextCursor(cur)
-        if e.find(s):
+        if e.find_wrapped(s):
             return
         self.statusBar().showMessage("未找到: %s" % s, 5000)
 
@@ -1606,17 +1653,10 @@ class MainWindow(QMainWindow):
                 return
             s = ed_find.text()
             if not s: return
-            doc = ed.document()
-            c = doc.find(s, ed.textCursor(), flags())
-            if c.isNull():
-                start = QTextCursor(doc)
-                start.movePosition(QTextCursor.MoveOperation.Start)
-                c = doc.find(s, start, flags())
-            if c.isNull():
+            if not ed.find_wrapped(s, cb_case.isChecked(), cb_whole.isChecked()):
                 if not quiet:
                     lbl.setText("未找到: %s" % s)
                 return
-            ed.setTextCursor(c)
             if not quiet:
                 lbl.setText("已定位")
 
@@ -1636,6 +1676,9 @@ class MainWindow(QMainWindow):
                 matched = sel == s
             else:
                 matched = sel.lower() == s.lower()
+            if matched and cb_whole.isChecked():
+                hit = ed.document().find(s, c.selectionStart(), flags())
+                matched = not hit.isNull() and hit.selectionStart() == c.selectionStart()
             if not matched:
                 do_next(ed)
                 return
@@ -1652,21 +1695,9 @@ class MainWindow(QMainWindow):
                 return
             s, repl = ed_find.text(), ed_repl.text()
             if not s: return
-            doc = ed.document()
-            c = QTextCursor(doc)
-            c.beginEditBlock()
-            count, guard = 0, 0
-            while guard < 20000:
-                guard += 1
-                nxt = doc.find(s, c, flags())
-                if nxt.isNull(): break
-                nxt.insertText(repl)
-                c = nxt
-                count += 1
-            c.endEditBlock()
+            count = ed.replace_everywhere(s, repl, cb_case.isChecked(), cb_whole.isChecked())
             self.refresh_status()
-            suffix = "（已达单次上限 20000）" if guard >= 20000 else ""
-            lbl.setText("全部替换: %d 处%s" % (count, suffix))
+            lbl.setText("全部替换: %d 处" % count)
 
         b_next.clicked.connect(lambda: do_next())
         b_repl.clicked.connect(do_replace)
@@ -1732,17 +1763,12 @@ class MainWindow(QMainWindow):
                 QMessageBox.StandardButton.No)
             if r != QMessageBox.StandardButton.Yes:
                 return False
-        if confirm and new_info.codec == "gbk":
-            outside = gbk_outside_report(text)
-            if outside:
-                r = QMessageBox.question(
-                    self, "编码转换",
-                    "内容含 %d 个 GBK 字符集外字符，写入 GBK 会变成 '?'。\n是否继续？"
-                    % outside,
-                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                    QMessageBox.StandardButton.No)
-                if r != QMessageBox.StandardButton.Yes:
-                    return False
+        try:
+            out = encode_as(text, new_info)
+        except UnicodeEncodeError as ex:
+            QMessageBox.critical(self, "无法转换", f"{new_info.encoding} 无法表示字符 "
+                                 f"{ex.object[ex.start]!r}。请使用 UTF-8。")
+            return False
         old_info = d.info
         if d.untitled or not save:
             d.info = new_info
@@ -1754,11 +1780,11 @@ class MainWindow(QMainWindow):
             self.refresh_status()
             self.statusBar().showMessage("编码已设为 %s（尚未写盘）" % new_info.encoding, 6000)
             return True
-        out = encode_as(text, new_info)
         if not self._write_doc_bytes(d, out):
             return False
         d.info = new_info
         d.original_bytes, d.original_text, d.dirty = out, text, False
+        e.saved_length = e.document().characterCount()
         self._refresh_tab_title(e, d)
         self.refresh_status()
         self.statusBar().showMessage(
@@ -1851,7 +1877,8 @@ class MainWindow(QMainWindow):
         info = QLabel(
             "关联 9 个 C/C++ 扩展名：源文件 .c/.cpp/.cc/.cxx ↔ 蓝色 C++ 图标（source.ico），"
             "头文件 .h/.hpp/.hh/.hxx/.h++ ↔ 红色 C++ 图标（header.ico）；不关联 .dev 工程文件。\n"
-            "关联会写入 HKCU 下的 ProgID、DefaultIcon 与资源管理器 OpenWithList；"
+            "关联会写入 HKCU 下的 ProgID、DefaultIcon、OpenWithList / OpenWithProgids，"
+            "并注册「设置 → 应用 → 已安装的应用」与「设置应用程序的默认值」中的 CppStudio（无需管理员）；"
             "Windows 10/11 若「Windows 默认」列仍是其它程序，需到「设置 → 应用 → "
             "默认应用 → 按文件类型指定默认应用」为对应扩展名选择 CppStudio.exe。\n"
             "关联后若资源管理器图标未立刻变化，按 F5 刷新或重新打开文件夹；"
@@ -1862,6 +1889,9 @@ class MainWindow(QMainWindow):
         b_ok = bb.addButton("关联", QDialogButtonBox.ButtonRole.AcceptRole)
         b_undo = bb.addButton("解除关联并还原", QDialogButtonBox.ButtonRole.ActionRole)
         b_ref = bb.addButton("刷新", QDialogButtonBox.ButtonRole.ActionRole)
+        b_defaults = bb.addButton("Windows 默认应用", QDialogButtonBox.ButtonRole.ActionRole)
+        b_defaults.clicked.connect(lambda: QDesktopServices.openUrl(
+            QUrl("ms-settings:defaultapps?registeredAppUser=CppStudio")))
         bb.addButton("关闭", QDialogButtonBox.ButtonRole.RejectRole)
         v.addWidget(bb)
 
@@ -1886,8 +1916,10 @@ class MainWindow(QMainWindow):
                     QMessageBox.warning(dlg, "关联", rep["warning"])
                 elif rep.get("ok"):
                     QMessageBox.information(dlg, "关联",
-                                            "结果: %s\n已关联: %s\n文件图标: 头文件红色 C++ 牌 / 源文件蓝色 C++ 牌" %
-                                            (rep.get("verified"), ", ".join(rep.get("extensions", []))))
+                                            "结果: %s\n已关联: %s\n文件图标: 头文件红色 C++ 牌 / 源文件蓝色 C++ 牌\n"
+                                            "系统设置可见: %s" %
+                                            (rep.get("verified"), ", ".join(rep.get("extensions", [])),
+                                             rep.get("app_registered")))
                 else:
                     QMessageBox.warning(dlg, "关联", "关联失败: %s" % rep.get("error", "未知错误"))
             refresh()
@@ -2010,6 +2042,7 @@ class MainWindow(QMainWindow):
                 return
             self.settings["window_geometry"] = capture_window_state(self)
             save_settings(self.settings)
+        self._cancel_launch()
         self.debug.stop()
         # 退出软件时一并终止编译/运行/临时控制台进程树，不留常驻窗口与临时文件
         self.service.stop()
@@ -2039,6 +2072,12 @@ def main(argv=None):
     files = cli.cli_files(argv)
     if acquire_instance(files):
         return 0
+    # 换解压目录 / 换电脑后首次启动：若注册表里本软件的打开命令或图标仍指向旧目录，
+    # 自动按当前安装根修复；无失效项时不写任何注册表。
+    try:
+        associations.repair_if_stale()
+    except Exception:
+        pass
     win = MainWindow()
     if files:
         win.open_file(Path(files[0]), ask=True)

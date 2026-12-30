@@ -1,0 +1,16 @@
+[package]
+name = "cppstudio_native"
+version = "2.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.24.2", features = ["extension-module", "abi3-py313"] }
+
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_SystemServices"] }
+
+[[bin]]
+name = "cppstudio-runner"
+path = "src/runner.rs"
